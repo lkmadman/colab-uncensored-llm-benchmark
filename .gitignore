@@ -1,0 +1,68 @@
+# ---------------------------------------------------------------------------
+# Model weights: never committed. The notebook downloads them inside Colab.
+# ---------------------------------------------------------------------------
+*.gguf
+*.ggml
+*.safetensors
+*.sft
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.imatrix
+*.incomplete
+models/
+model/
+weights/
+
+# Hugging Face / transfer caches
+.hf_cache/
+.cache/
+huggingface/
+*.lock.part
+
+# ---------------------------------------------------------------------------
+# Generated benchmark output (re-create it by re-running the notebook)
+# ---------------------------------------------------------------------------
+benchmark_results/
+benchmark_logs/
+*.log
+
+# ---------------------------------------------------------------------------
+# Python / notebook hygiene
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+
+# ---------------------------------------------------------------------------
+# Secrets and editor noise
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+secrets.json
+*.key
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# ---------------------------------------------------------------------------
+# Isolated GitHub CLI auth context (never part of the project)
+# ---------------------------------------------------------------------------
+.gh-config/
+gh-isolated/
+*.part
+superseded_records.jsonl

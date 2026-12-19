@@ -1,0 +1,24 @@
+# Runtime requirements for the Colab Uncensored LLM Benchmark Lab.
+#
+# IMPORTANT
+#   * On Google Colab, do not run `pip install -r requirements.txt` by hand.
+#     Cell 04 of benchmark.ipynb installs the CUDA build of llama-cpp-python from
+#     the wheel index that matches the runtime's CUDA version, and it skips the
+#     install entirely when a working build is already present.
+#   * Local development needs none of this: the validation harness uses stdlib
+#     Python plus mocks, and no model weights are ever downloaded locally.
+#
+# Python 3.10 - 3.12 (Colab runtime). The CUDA wheel for 0.3.37 is py3-none,
+# so the same pin works for any of those interpreters.
+
+# Inference engine. The notebook installs the CUDA wheel build of this pin:
+#   pip install "llama-cpp-python==0.3.37" \
+#       --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cu124
+llama-cpp-python==0.3.37
+
+# Model download, caching and resumable transfers.
+huggingface_hub>=0.25,<2
+
+# Already present in every Colab GPU runtime; listed so the pins are explicit.
+# torch (CUDA build) - used only for optional VRAM telemetry and CUDA detection.
+# numpy, pandas - provided by the runtime, not installed by the notebook.

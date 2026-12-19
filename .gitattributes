@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+# Binary / generated artefacts
+*.ipynb diff=json linguist-language=Jupyter
+*.gguf binary
+*.safetensors binary
+*.png binary
+*.jpg binary

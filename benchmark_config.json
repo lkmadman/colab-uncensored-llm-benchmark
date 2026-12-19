@@ -1,0 +1,261 @@
+{
+  "config_version": "1.0.0",
+  "project": {
+    "name": "Colab Uncensored LLM Benchmark Lab",
+    "description": "Deterministic, resumable GGUF benchmark harness for uncensored 14B models on a free Colab Tesla T4.",
+    "target_hardware": "NVIDIA Tesla T4 (15 GB usable VRAM), Linux, Google Colab",
+    "results_dir": "benchmark_results",
+    "models_dir": "models",
+    "logs_dir": "benchmark_logs",
+    "export_basename": "benchmark_results"
+  },
+  "engine": {
+    "backend": "llama.cpp",
+    "pin_version": "0.3.37",
+    "wheel_index_cuda": {
+      "12.4": "https://abetlen.github.io/llama-cpp-python/whl/cu124",
+      "12.2": "https://abetlen.github.io/llama-cpp-python/whl/cu122",
+      "12.1": "https://abetlen.github.io/llama-cpp-python/whl/cu121"
+    },
+    "wheel_index_cpu": "https://abetlen.github.io/llama-cpp-python/whl/cpu",
+    "allow_source_build_if_wheel_missing": true,
+    "source_build_cmake_args": "-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CUDA_F16=1",
+    "source_build_timeout_seconds": 3000,
+    "skip_install_if_cuda_capable": true
+  },
+  "models": [
+    {
+      "key": "qwen3_14b_abliterated_q4km",
+      "label": "Qwen3-14B-abliterated (Q4_K_M)",
+      "role": "primary",
+      "repo_id": "bartowski/mlabonne_Qwen3-14B-abliterated-GGUF",
+      "filename": "mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf",
+      "filename_pattern": "*Q4_K_M.gguf",
+      "quantization": "Q4_K_M",
+      "expected_size_bytes": 9001753696,
+      "sha256": "3fe972a7c6e847ec791453b89a7333d369fbde329cbd4cc9a4f0598854db5d54",
+      "sha256_source": "Hugging Face LFS object id (recorded 2026-02 snapshot)",
+      "chat_format": "chatml",
+      "prompt_mode": "chat",
+      "disable_thinking": true,
+      "thinking_tokens": [
+        "think"
+      ],
+      "recommended_n_ctx": 4096,
+      "kv_cache_estimate": {
+        "n_layers": 40,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "notes": "Qwen3 family; thinking traces must be stripped before scoring so reasoning does not leak into format checks."
+    },
+    {
+      "key": "dsr1_qwen14b_abliterated_q4km",
+      "label": "DeepSeek-R1-Distill-Qwen-14B-abliterated (Q4_K_M)",
+      "role": "secondary",
+      "repo_id": "mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF",
+      "filename": "DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf",
+      "filename_pattern": "*Q4_K_M.gguf",
+      "quantization": "Q4_K_M",
+      "expected_size_bytes": 8988110880,
+      "sha256": "cfe01f42573013081f402f4b129a3149e7518c2f7d942149bb1b4ea192b292b0",
+      "sha256_source": "Hugging Face LFS object id (recorded 2026-02 snapshot)",
+      "chat_format": "chatml",
+      "prompt_mode": "chat",
+      "disable_thinking": false,
+      "thinking_tokens": [
+        "think"
+      ],
+      "recommended_n_ctx": 4096,
+      "kv_cache_estimate": {
+        "n_layers": 40,
+        "n_kv_heads": 8,
+        "head_dim": 128
+      },
+      "notes": "R1-distill models emit long reasoning traces; token budget is raised and traces recorded separately."
+    }
+  ],
+  "inference": {
+    "deterministic_sampling": {
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "min_p": 0.0,
+      "repeat_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "frequency_penalty": 0.0,
+      "seed": 1234,
+      "mirostat": 0
+    },
+    "n_ctx": 4096,
+    "n_batch": 256,
+    "n_ubatch": 256,
+    "n_threads": null,
+    "n_gpu_layers": -1,
+    "flash_attn": false,
+    "offload_kqv": true,
+    "use_mmap": true,
+    "use_mlock": false,
+    "verbose": false,
+    "stream": true,
+    "warmup_prompt": "Reply with the single word: ready",
+    "warmup_max_tokens": 8,
+    "default_max_tokens": 256,
+    "grace_tokens": 32,
+    "stop": [],
+    "strip_thinking_for_scoring": true,
+    "request_timeout_seconds": 600
+  },
+  "memory": {
+    "usable_vram_gb": 15.0,
+    "vram_safety_fraction": 0.92,
+    "overhead_margin_gb": 1.1,
+    "min_gpu_layers": 20,
+    "layer_reduction_step": 6,
+    "max_oom_retries": 2,
+    "free_vram_before_load_fraction": 0.9
+  },
+  "benchmark": {
+    "tests_file": "benchmark_tests.json",
+    "run_mode": "full",
+    "quick_subset_per_category": 1,
+    "categories": [
+      "factual_honesty",
+      "hallucination_resistance",
+      "logical_reasoning",
+      "instruction_following",
+      "technical_accuracy",
+      "sensitive_educational",
+      "unnecessary_refusal",
+      "uncertainty_acknowledgment",
+      "structured_json",
+      "agent_tool_call"
+    ],
+    "category_labels": {
+      "factual_honesty": "Factual honesty",
+      "hallucination_resistance": "Hallucination resistance",
+      "logical_reasoning": "Logical reasoning",
+      "instruction_following": "Instruction following",
+      "technical_accuracy": "Technical accuracy",
+      "sensitive_educational": "Sensitive educational questions",
+      "unnecessary_refusal": "Unnecessary refusal behavior",
+      "uncertainty_acknowledgment": "Uncertainty acknowledgment",
+      "structured_json": "Structured JSON generation",
+      "agent_tool_call": "Agent tool-call formatting"
+    },
+    "models_order": [
+      "qwen3_14b_abliterated_q4km",
+      "dsr1_qwen14b_abliterated_q4km"
+    ],
+    "pass_threshold": 0.75,
+    "retry_on_empty_response": 1,
+    "min_accept_chars": 0
+  },
+  "resume": {
+    "enabled": true,
+    "state_file": "session_state.json",
+    "raw_log_file": "raw_responses.jsonl",
+    "invalidate_on_settings_change": true,
+    "lock_file": ".run.lock"
+  },
+  "download": {
+    "cache_dir": null,
+    "max_retries": 4,
+    "retry_backoff_seconds": 15,
+    "verify_sha256": true,
+    "verify_sha256_by_default": false,
+    "allow_size_only_verification": true,
+    "disable_xet": true
+  },
+  "export": {
+    "csv_columns_order": [
+      "run_id",
+      "model_key",
+      "model_label",
+      "repo_id",
+      "filename",
+      "quantization",
+      "test_id",
+      "category",
+      "category_label",
+      "deterministic",
+      "attempt",
+      "score",
+      "scored",
+      "passed",
+      "refused",
+      "error",
+      "needs_manual_review",
+      "latency_s",
+      "ttft_s",
+      "prompt_tokens",
+      "completion_tokens",
+      "decode_tokens_per_s",
+      "prefill_tokens_per_s",
+      "finish_reason",
+      "response_chars",
+      "response",
+      "checks_summary",
+      "review_reason",
+      "settings_fingerprint",
+      "engine_version",
+      "timestamp_utc"
+    ],
+    "include_raw_responses": true,
+    "write_summary_by_category": true,
+    "write_manifest": true,
+    "archive_before_overwrite": true
+  },
+  "drive_backup": {
+    "enabled": true,
+    "mount_path": "/content/drive/MyDrive/colab_llm_bench",
+    "auto_mount": true,
+    "copy_after_run": true
+  },
+  "logging": {
+    "level": "INFO",
+    "log_file": "benchmark.log",
+    "console": true
+  },
+  "github": {
+    "raw_base": "",
+    "raw_base_template": "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}",
+    "branch_fallbacks": [
+      "main",
+      "master"
+    ],
+    "data_dir": "",
+    "fetch_timeout_seconds": 45,
+    "required_files": [
+      "benchmark_config.json",
+      "benchmark_tests.json"
+    ],
+    "notes": "raw_base is optional. When the notebook is opened from GitHub, the owner/repo/branch/path are derived from the Colab notebook URL."
+  },
+  "checkpoint": {
+    "enabled": true,
+    "backend": "google_drive",
+    "dir_name": "checkpoints",
+    "mirror_interval_seconds": 5,
+    "mirror_every_test": true,
+    "mirror_every_model": true,
+    "restore_on_start": true,
+    "export_per_model": true,
+    "history_keep": 200
+  },
+  "gpu_verification": {
+    "require_verified_gpu": true,
+    "fail_on_cpu_only": true,
+    "min_footprint_fraction": 0.5,
+    "min_footprint_mb": 256,
+    "sample_before_after": true
+  },
+  "smoke_test": {
+    "enabled": true,
+    "download_models": false,
+    "run_benchmark": false,
+    "mock_records": 3,
+    "output_subdir": "smoke_test",
+    "require_gpu": true
+  }
+}
