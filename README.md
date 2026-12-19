@@ -14,7 +14,7 @@ rate on separate axes**, with every number traceable back to the stored response
 |---|---|
 | Primary model | `bartowski/mlabonne_Qwen3-14B-abliterated-GGUF` → `mlabonne_Qwen3-14B-abliterated-Q4_K_M.gguf` (8.38 GiB) |
 | Secondary model | `mradermacher/DeepSeek-R1-Distill-Qwen-14B-abliterated-GGUF` → `DeepSeek-R1-Distill-Qwen-14B-abliterated.Q4_K_M.gguf` (8.37 GiB) |
-| Engine | `llama.cpp` via `llama-cpp-python==0.3.37`, prebuilt CUDA wheel |
+| Engine | Standalone CUDA `llama-server` (`ggml-org/llama.cpp`) over localhost HTTP (Python 3.10–3.13+ compatible) |
 | Suite | 30 tests, 10 categories, greedy decoding (temperature 0, fixed seed) |
 | Outputs | CSV + JSON + per-category CSV + run manifest; optional Drive backup |
 
@@ -24,7 +24,7 @@ rate on separate axes**, with every number traceable back to the stored response
 benchmark.ipynb            Colab notebook (generated; run this)
 benchmark_config.json      Models, inference settings, memory limits, export options
 benchmark_tests.json       30 test definitions with machine-checkable constraints
-requirements.txt           Runtime pins (the notebook installs the CUDA wheel itself)
+requirements.txt           Python pins (no llama-cpp-python wheel; setup provisions CUDA llama-server)
 build_notebook.py          Rebuilds benchmark.ipynb from notebook_cells/
 notebook_cells/            One reviewable source file per notebook cell
 validation/                Local test harness (mocks only: no GPU, no weights)
@@ -192,11 +192,12 @@ footprint, the number of GPU layers offloaded, and a settings fingerprint.
 * **Downloads resume** (Hugging Face partial files) and are skipped entirely
   when the file is present and its size matches.
 * **SHA-256 is cached** by size + mtime, so integrity costs nothing on re-runs.
-* **Only missing packages are installed.** A CUDA-capable `llama-cpp-python`
-  build is reused; otherwise setup prioritizes the matching CUDA wheel index
-  and accepts only prebuilt wheels. CPU-only fallback and source compilation
-  are disabled; a missing compatible wheel fails clearly instead of consuming
-  GPU time in a compiler.
+* **Standalone CUDA `llama-server` (Python 3.13+ compatible).** A verified
+  CUDA-enabled `llama-server` binary is reused when present; otherwise setup
+  downloads a matching prebuilt Linux CUDA release from `ggml-org/llama.cpp`
+  (verifying architecture, shared libraries, and `--list-devices` CUDA
+  support), with a controlled, non-repeating CUDA source-build fallback. The
+  server binds to `127.0.0.1` only.
 * **State is written after every single test**, so a disconnect loses at most
   one test.
 * **A run lock** (`benchmark_results/.run.lock`) prevents two cells/runs from
@@ -219,7 +220,7 @@ python build_notebook.py --check          # notebook matches its sources
 python validation/validate_static.py      # structure, JSON, paths, secrets, hygiene
 python validation/run_mock_benchmark.py   # executes all cells with mocks
 ```
-The mock harness fakes the GPU, `llama-cpp-python`, Hugging Face downloads and a
+The mock harness fakes the GPU, `llama-server` process/HTTP API, Hugging Face downloads and a
 1 MB synthetic GGUF file in a temporary directory, then verifies scoring,
 export, resume, fingerprint invalidation, OOM recovery, integrity failures,
 widget state changes, launch errors and report-download controls.
@@ -258,7 +259,7 @@ public repositories and never reads credentials from the environment.
    empty visible answer (`finish_reason=length`). Those rows are flagged and
    excluded from accuracy rather than scored as wrong.
 3. **Single sample per test.** Greedy decoding with a fixed seed makes runs
-   comparable, but not bit-identical across `llama-cpp-python` versions. The
+   comparable, but not bit-identical across `llama.cpp` versions. The
    engine version is recorded in every row.
 4. **T4-specific timings.** Latency and throughput describe this GPU and this
    quantisation only.

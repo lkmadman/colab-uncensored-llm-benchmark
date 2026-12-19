@@ -113,12 +113,16 @@ def validate_config():
           len({m.get("key") for m in models}) == len(models))
     check("primary model is listed first",
           models[0].get("role") == "primary", models[0].get("role"))
-    indexes = config["engine"]["wheel_index_cuda"]
-    check("wheel indexes are https",
-          all(str(url).startswith("https://") for url in indexes.values()), indexes)
-    check("config pins a llama-cpp-python version",
-          bool(re.fullmatch(r"\d+\.\d+\.\d+", str(config["engine"]["pin_version"]))),
-          config["engine"]["pin_version"])
+    check("engine uses standalone llama-server",
+          config["engine"].get("mode") == "llama-server"
+          and config["engine"].get("binary_name") == "llama-server",
+          config["engine"])
+    check("engine binds localhost only",
+          config["engine"].get("host") == "127.0.0.1",
+          config["engine"].get("host"))
+    check("engine targets ggml-org/llama.cpp",
+          config["engine"].get("repo") == "ggml-org/llama.cpp",
+          config["engine"].get("repo"))
     sampling = config["inference"]["deterministic_sampling"]
     check("sampling is greedy/deterministic",
           sampling["temperature"] == 0.0 and sampling["top_k"] == 1,
@@ -143,8 +147,11 @@ def validate_config():
           config["gpu_verification"]["require_verified_gpu"] is True)
     check("CPU-only inference fails loudly",
           config["gpu_verification"]["fail_on_cpu_only"] is True)
-    check("source compilation fallback is disabled",
-          config["engine"]["allow_source_build_if_wheel_missing"] is False)
+    check("controlled source compilation fallback targets CUDA sm_75",
+          isinstance(config["engine"].get("allow_source_build_fallback"), bool)
+          and "-DGGML_CUDA=ON" in str(config["engine"].get("source_build_cmake_args", ""))
+          and "75" in str(config["engine"].get("source_build_cmake_args", "")),
+          config["engine"].get("source_build_cmake_args"))
     check("smoke test downloads no models",
           config["smoke_test"]["download_models"] is False
           and config["smoke_test"]["run_benchmark"] is False)
@@ -254,7 +261,8 @@ REQUIRED_NOTEBOOK_FEATURES = {
     "manual review for custom questions": "score_mode",
     "optional Drive model cache": "Cache model files in Google Drive",
     "report download controls": "DOWNLOAD CSV",
-    "CUDA wheel-only install": "--only-binary=:all:",
+    "standalone llama-server binary": "verify_llama_binary",
+    "localhost-only server bind": '"--host", host',
     "no code-triggered JSON upload": "project_default",
 }
 
@@ -293,15 +301,15 @@ def validate_integration(nb):
           "hf_hub_download" in code and "resume" in code.lower())
     check("notebook has no manual JSON upload flow",
           "files.upload()" not in code and "_upload_data_file" not in code)
-    check("CUDA wheel is prioritized", '"--index-url", index' in code)
+    check("notebook does not depend on llama-cpp-python",
+          "import llama_cpp" not in code and "llama-cpp-python" not in code)
     deps_source = "".join(
         "".join(cell["source"]) for cell in nb["cells"]
         if cell["cell_type"] == "code"
         and cell.get("metadata", {}).get("cell_id") == "04_deps")
-    check("wheel_compatibility is defined before first call",
-          "def wheel_compatibility" in deps_source
-          and "wheel_compatibility()" in deps_source
-          and deps_source.index("def wheel_compatibility") < deps_source.index("wheel_compatibility()"))
+    check("runtime_compatibility is defined in 04_deps",
+          "def runtime_compatibility" in deps_source
+          and "def verify_llama_binary" in deps_source)
     check("no undefined top-level names across notebook cells",
           *_find_undefined_top_level_names(nb))
 
@@ -459,13 +467,12 @@ def validate_hygiene(config):
         check(".gitignore excludes {}".format(pattern), pattern in ignore)
 
     requirements = REQUIREMENTS.read_text(encoding="utf-8")
-    pin = config["engine"]["pin_version"]
-    check("requirements pins the same engine version as the config",
-          "llama-cpp-python=={}".format(pin) in requirements, pin)
+    check("requirements does not require llama-cpp-python wheel",
+          not re.search(r"^llama-cpp-python", requirements, re.MULTILINE))
     check("requirements does not force a torch install",
           not re.search(r"^torch", requirements, re.MULTILINE))
-    check("requirements documents the CUDA wheel index",
-          "abetlen.github.io/llama-cpp-python/whl/cu" in requirements)
+    check("requirements documents standalone llama-server",
+          "llama-server" in requirements)
 
 
 def validate_readme():

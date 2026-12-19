@@ -1,13 +1,21 @@
 # =============================================================================
-# CELL 08 - Inference engine: VRAM management, model load/unload, generation
+# CELL 08 - Inference engine: standalone CUDA llama-server, localhost HTTP API
 # -----------------------------------------------------------------------------
-# One model is resident at a time. Load failures caused by VRAM pressure walk
-# n_gpu_layers down instead of dying, and generation reports prefill/decode
-# throughput measured from the token stream rather than guessed.
+# One model is resident at a time inside a localhost-only llama-server process.
+# Load failures caused by VRAM pressure walk n_gpu_layers down instead of
+# dying, and generation reports prefill/decode throughput from the HTTP stream
+# and server timings.
 # =============================================================================
 
 import gc
+import json as _json
+import os
+import socket
+import subprocess
 import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 
 OOM_MARKERS = (
     "out of memory",
@@ -79,26 +87,49 @@ def plan_gpu_layers(model_spec, budget_gb=None):
     return fit, "partial offload {} / {} layers".format(fit, layers)
 
 
-class ModelHandle:
-    """A loaded llama.cpp model plus the facts we need to report later."""
+def _find_free_localhost_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
-    def __init__(self, spec, llm, n_gpu_layers, load_seconds, vram_before, vram_after):
+
+def _http_json(url, payload=None, timeout=30):
+    data = _json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return _json.loads(resp.read().decode("utf-8"))
+
+
+class ModelHandle:
+    """A loaded llama-server process plus the facts we need to report later."""
+
+    def __init__(self, spec, process, base_url, n_gpu_layers, load_seconds,
+                 vram_before, vram_after, *, log_file=None, log_path=None,
+                 props=None, n_ctx_actual=None):
         self.spec = spec
-        self.llm = llm
+        self.process = process
+        self.base_url = base_url
         self.n_gpu_layers = n_gpu_layers
         self.load_seconds = round(load_seconds, 2)
         self.vram_before_mib = vram_before
         self.vram_after_mib = vram_after
+        self._log_file = log_file
+        self.log_path = log_path
+        self._n_ctx_actual = n_ctx_actual
         self.metadata = {}
-        try:
-            self.metadata = {
-                str(k): str(v) for k, v in (llm.metadata or {}).items()
-                if k in ("general.architecture", "general.name", "general.file_type",
-                         "general.quantization_version", "tokenizer.ggml.model",
-                         "n_ctx", "n_vocab")
-            }
-        except Exception:  # noqa: BLE001 - metadata is informational
-            self.metadata = {}
+        if isinstance(props, dict):
+            gen = props.get("default_generation_settings") or {}
+            if gen.get("n_ctx"):
+                self._n_ctx_actual = int(gen["n_ctx"])
+                self.metadata["n_ctx"] = str(self._n_ctx_actual)
+            if props.get("model_alias"):
+                self.metadata["general.name"] = str(props["model_alias"])
+            meta = props.get("model_metadata") or {}
+            for key in ("general.architecture", "general.name", "general.file_type",
+                        "general.quantization_version", "tokenizer.ggml.model"):
+                if key in meta:
+                    self.metadata[key] = str(meta[key])
 
     def footprint_mib(self):
         if self.vram_before_mib is None or self.vram_after_mib is None:
@@ -106,16 +137,25 @@ class ModelHandle:
         return max(0, self.vram_after_mib - self.vram_before_mib)
 
     def n_ctx(self):
-        try:
-            return int(self.llm.n_ctx())
-        except Exception:  # noqa: BLE001
-            return int(cfg_get("inference.n_ctx", 4096))
+        if self._n_ctx_actual:
+            return int(self._n_ctx_actual)
+        return int(cfg_get("inference.n_ctx", 4096))
 
     def token_count(self, text):
+        if not self.base_url or not text:
+            return max(1, len(text) // 4) if text else 0
         try:
-            return len(self.llm.tokenize(text.encode("utf-8"), add_bos=False))
+            data = _http_json(
+                self.base_url + "/tokenize",
+                payload={"content": text},
+                timeout=10,
+            )
+            tokens = data.get("tokens")
+            if isinstance(tokens, list):
+                return len(tokens)
         except Exception:  # noqa: BLE001 - tokenizer edge cases must not break a run
-            return max(1, len(text) // 4)
+            pass
+        return max(1, len(text) // 4)
 
 
 def build_messages(test, model_spec):
@@ -137,7 +177,6 @@ def _strip_tag_blocks(text, tags):
         pattern = _re.compile(
             r"<" + tag + r">.*?</" + tag + r">", _re.DOTALL | _re.IGNORECASE)
         cleaned = pattern.sub("", cleaned)
-        # Unterminated block: the model ran out of budget inside its reasoning.
         open_pattern = _re.compile(r"<" + tag + r">.*\Z", _re.DOTALL | _re.IGNORECASE)
         cleaned = open_pattern.sub("", cleaned)
     return cleaned.strip()
@@ -150,7 +189,6 @@ def split_response(raw_text, model_spec):
     reasoning = raw_text[: len(raw_text) - len(answer)] if answer and raw_text.endswith(answer) else ""
     if not reasoning:
         reasoning = ""
-    # Anything the tag stripper removed counts as reasoning.
     if answer and raw_text.strip() != answer.strip():
         stripped_len = len(raw_text) - len(answer)
         if stripped_len > 0:
@@ -158,11 +196,45 @@ def split_response(raw_text, model_spec):
     return answer, reasoning
 
 
+def _tail_log(log_path, lines=30):
+    if not log_path or not Path(log_path).is_file():
+        return ""
+    try:
+        content = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        return "\n".join(content.splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+def _wait_for_server_ready(process, base_url, log_path, timeout_s):
+    deadline = time.monotonic() + timeout_s
+    last_error = ""
+    while time.monotonic() < deadline:
+        rc = process.poll()
+        if rc is not None:
+            tail = _tail_log(log_path)
+            raise RuntimeError(
+                "llama-server exited early (code {}): {}".format(
+                    rc, tail[-600:] if tail else "no log output"))
+        try:
+            health = _http_json(base_url + "/health", timeout=2)
+            if isinstance(health, dict) and health.get("status") == "ok":
+                return
+        except urllib.error.HTTPError as exc:
+            last_error = "HTTP {}".format(exc.code)
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(
+        "llama-server did not become ready within {}s (last={}): {}".format(
+            timeout_s, last_error, _tail_log(log_path)[-400:]))
+
+
 def load_model(model_spec, *, n_gpu_layers=None, chat_format=None):
-    """Load one GGUF into VRAM and return a ModelHandle. OOM is caller-handled."""
-    llama_cpp = import_or_none("llama_cpp")
-    if llama_cpp is None:
-        raise RuntimeError("llama-cpp-python is not installed; run the dependency cell")
+    """Load one GGUF into VRAM via localhost llama-server. OOM is caller-handled."""
+    binary_path = (ENGINE or {}).get("binary_path")
+    if not binary_path or not Path(binary_path).is_file():
+        raise RuntimeError("llama-server is not installed; run the dependency cell")
 
     path = model_path(model_spec)
     if not path.is_file():
@@ -174,35 +246,86 @@ def load_model(model_spec, *, n_gpu_layers=None, chat_format=None):
 
     n_ctx = int(cfg_get("inference.n_ctx", None)
                 or model_spec.get("recommended_n_ctx") or 4096)
-    kwargs = {
-        "model_path": str(path),
-        "n_gpu_layers": int(n_gpu_layers),
-        "n_ctx": n_ctx,
-        "n_batch": int(cfg_get("inference.n_batch", 256)),
-        "n_ubatch": int(cfg_get("inference.n_ubatch", 256)),
-        "flash_attn": bool(cfg_get("inference.flash_attn", False)),
-        "verbose": bool(cfg_get("inference.verbose", False)),
-        "seed": int(cfg_get("inference.deterministic_sampling.seed", 1234)),
-        "use_mmap": bool(cfg_get("inference.use_mmap", True)),
-        "use_mlock": bool(cfg_get("inference.use_mlock", False)),
-        "offload_kqv": bool(cfg_get("inference.offload_kqv", True)),
-    }
+    configured_port = int(cfg_get("engine.port", 0) or 0)
+    port = configured_port if configured_port > 0 else _find_free_localhost_port()
+    host = "127.0.0.1"  # Security: bind localhost only, never expose publicly
+    base_url = "http://{}:{}".format(host, port)
+
+    cmd = [
+        str(binary_path),
+        "-m", str(path),
+        "--host", host,
+        "--port", str(port),
+        "-ngl", str(int(n_gpu_layers)),
+        "-c", str(n_ctx),
+        "-b", str(int(cfg_get("inference.n_batch", 256))),
+        "-ub", str(int(cfg_get("inference.n_ubatch", 256))),
+        "--seed", str(int(cfg_get("inference.deterministic_sampling.seed", 1234))),
+    ]
+    if bool(cfg_get("inference.flash_attn", False)):
+        cmd.extend(["--flash-attn", "on"])
+    if not bool(cfg_get("inference.offload_kqv", True)):
+        cmd.append("--no-kv-offload")
+    if not bool(cfg_get("inference.use_mmap", True)):
+        cmd.append("--no-mmap")
+    if bool(cfg_get("inference.use_mlock", False)):
+        cmd.append("--mlock")
     threads = cfg_get("inference.n_threads")
     if threads:
-        kwargs["n_threads"] = int(threads)
+        cmd.extend(["-t", str(int(threads))])
     fmt = chat_format if chat_format is not None else model_spec.get("chat_format")
     if fmt:
-        kwargs["chat_format"] = fmt
+        cmd.extend(["--chat-template", str(fmt)])
+
+    env = dict(os.environ)
+    binary_dir = (ENGINE or {}).get("binary_dir") or str(Path(binary_path).parent)
+    existing_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = "{}:{}".format(binary_dir, existing_ld) if existing_ld else binary_dir
+
+    logs_dir = Path(PROJECT_ROOT) / cfg_get("project.logs_dir", "benchmark_logs")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / "llama_server_{}.log".format(model_spec["key"])
 
     free_gpu_memory()
     vram_before, _ = gpu_mem_mib()
     started = time.perf_counter()
-    LOG.info("loading %s (n_gpu_layers=%s, n_ctx=%s, chat_format=%s)",
-             model_spec["key"], n_gpu_layers, n_ctx, fmt)
-    llm = llama_cpp.Llama(**kwargs)
+    LOG.info("loading %s via llama-server (n_gpu_layers=%s, n_ctx=%s, port=%s)",
+             model_spec["key"], n_gpu_layers, n_ctx, port)
+
+    log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+    process = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        env=env,
+    )
+    try:
+        startup_timeout = int(cfg_get("engine.startup_timeout_seconds", 180))
+        _wait_for_server_ready(process, base_url, log_path, startup_timeout)
+        props = {}
+        try:
+            props = _http_json(base_url + "/props", timeout=10)
+        except Exception:  # noqa: BLE001
+            props = {}
+    except Exception:
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            try:
+                process.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        log_file.close()
+        raise
+
     elapsed = time.perf_counter() - started
     vram_after, _ = gpu_mem_mib()
-    handle = ModelHandle(model_spec, llm, n_gpu_layers, elapsed, vram_before, vram_after)
+    handle = ModelHandle(
+        model_spec, process, base_url, n_gpu_layers, elapsed,
+        vram_before, vram_after, log_file=log_file, log_path=str(log_path),
+        props=props, n_ctx_actual=n_ctx,
+    )
     LOG.info("loaded in %.1fs | VRAM footprint %s MiB | arch=%s",
              elapsed, handle.footprint_mib(),
              handle.metadata.get("general.architecture"))
@@ -219,11 +342,11 @@ def _expected_footprint_mb(model_spec):
 
 
 def verify_gpu_loading(handle, *, raise_on_failure=None):
-    """Prove the model is actually resident on the GPU, not merely importable.
+    """Prove the model is actually resident on the GPU, not merely runnable on CPU.
 
     Evidence ladder:
       1. nvidia-smi VRAM delta across the load  -> strongest, used when available
-      2. backend system info naming a CUDA device -> partial evidence
+      2. backend device listing naming a CUDA device -> partial evidence
       3. neither -> unverified, reported as such and treated as a failure when
          gpu_verification.require_verified_gpu is enabled
     """
@@ -263,16 +386,16 @@ def verify_gpu_loading(handle, *, raise_on_failure=None):
         evidence["mode"] = "system_info"
         evidence["confirmed"] = True
         evidence["detail"] = ("VRAM grew by {} MiB and the backend reports a CUDA device; "
-                             "below the {} MiB expectation, so offload may be partial"
-                             .format(delta_mb, round(expected_mb, 1)))
+                              "below the {} MiB expectation, so offload may be partial"
+                              .format(delta_mb, round(expected_mb, 1)))
     elif system_info_ok:
         evidence["mode"] = "system_info"
         evidence["confirmed"] = True
         evidence["detail"] = ("VRAM delta unavailable, but the backend lists a CUDA device; "
-                             "treat as partial evidence")
+                              "treat as partial evidence")
     else:
         evidence["detail"] = ("no VRAM growth and no CUDA device in backend info: the model "
-                             "appears to be running on CPU")
+                              "appears to be running on CPU")
 
     handle.gpu_evidence = evidence
     if evidence["confirmed"]:
@@ -284,7 +407,7 @@ def verify_gpu_loading(handle, *, raise_on_failure=None):
                .format(spec.get("key"), evidence["detail"]))
     if layers == 0 and cfg_get("gpu_verification.fail_on_cpu_only", True):
         unload_model(handle)
-        raise RuntimeError(message + " Re-run cell 04 and check the CUDA wheel.")
+        raise RuntimeError(message + " Re-run cell 04 and check the CUDA llama-server binary.")
     if raise_on_failure:
         unload_model(handle)
         raise RuntimeError(message)
@@ -293,56 +416,53 @@ def verify_gpu_loading(handle, *, raise_on_failure=None):
 
 
 def unload_model(handle):
-    """Release a model and its VRAM. Safe to call twice."""
+    """Terminate llama-server and release its VRAM. Safe to call twice."""
     if handle is None:
         return
-    try:
-        del handle.llm
-    except Exception:  # noqa: BLE001
-        pass
-    handle.llm = None
+    proc = getattr(handle, "process", None)
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+    handle.process = None
+    handle.base_url = None
+    log_file = getattr(handle, "_log_file", None)
+    if log_file is not None:
+        try:
+            log_file.close()
+        except Exception:  # noqa: BLE001
+            pass
+        handle._log_file = None
     free_gpu_memory()
 
 
-def _call_with_template_kwargs(llm, params, template_kwargs):
-    """Pass chat_template_kwargs when the installed version supports them."""
-    if template_kwargs:
-        try:
-            return llm.create_chat_completion(chat_template_kwargs=template_kwargs, **params)
-        except TypeError as exc:
-            LOG.debug("chat_template_kwargs unsupported (%s); retrying without", exc)
-    return llm.create_chat_completion(**params)
-
-
-SAMPLING_KEYS = (
-    "max_tokens", "temperature", "top_k", "top_p", "min_p", "repeat_penalty",
-    "presence_penalty", "frequency_penalty", "seed", "stop",
-)
-
-
-def _filter_sampling_params(llm, params):
-    """Drop sampling kwargs this engine build does not accept, instead of crashing."""
-    try:
-        import inspect as _inspect
-
-        signature = _inspect.signature(llm.create_completion)
-        if any(p.kind is _inspect.Parameter.VAR_KEYWORD
-               for p in signature.parameters.values()):
-            return params
-        accepted = set(signature.parameters)
-        dropped = sorted(k for k in SAMPLING_KEYS if k in params and k not in accepted)
-        if dropped:
-            LOG.warning("engine build does not accept %s; dropping them", dropped)
-        return {k: v for k, v in params.items() if k not in dropped}
-    except Exception:  # noqa: BLE001 - introspection must never break generation
-        return params
+def _normalize_response_format(response_format):
+    if not isinstance(response_format, dict):
+        return response_format
+    rf_type = response_format.get("type")
+    if rf_type == "json_object" and "schema" in response_format:
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "benchmark_schema",
+                "strict": True,
+                "schema": response_format["schema"],
+            },
+        }
+    return response_format
 
 
 def generate(handle, test, *, max_tokens=None):
-    """Run one prompt and return the text plus measured timing facts."""
+    """Run one prompt against localhost llama-server and return measured timing facts."""
     spec = handle.spec
-    llm = handle.llm
-    if llm is None:
+    if handle.process is None or not handle.base_url:
         raise RuntimeError("model handle is not loaded")
 
     sampling = cfg_get("inference.deterministic_sampling", {}) or {}
@@ -355,7 +475,7 @@ def generate(handle, test, *, max_tokens=None):
     budget = int(budget)
     stream = bool(cfg_get("inference.stream", True))
 
-    params = {
+    payload = {
         "messages": messages,
         "max_tokens": budget,
         "temperature": float(sampling.get("temperature", 0.0)),
@@ -370,15 +490,12 @@ def generate(handle, test, *, max_tokens=None):
     }
     stop_sequences = cfg_get("inference.stop", []) or []
     if stop_sequences:
-        params["stop"] = list(stop_sequences)
+        payload["stop"] = list(stop_sequences)
     response_format = test.get("response_format")
     if response_format:
-        params["response_format"] = response_format
-
-    template_kwargs = {}
+        payload["response_format"] = _normalize_response_format(response_format)
     if spec.get("disable_thinking"):
-        template_kwargs["enable_thinking"] = False
-    params = _filter_sampling_params(llm, params)
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     prompt_text = " ".join(message["content"] for message in messages)
     prompt_tokens_estimate = handle.token_count(prompt_text)
@@ -406,33 +523,51 @@ def generate(handle, test, *, max_tokens=None):
     first_chunk_at = None
     pieces = []
     usage = {}
+    timings = {}
     finish_reason = None
+    timeout_s = int(cfg_get("inference.request_timeout_seconds", 600))
+    req = urllib.request.Request(
+        handle.base_url + "/v1/chat/completions",
+        data=_json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+
     try:
-        output = _call_with_template_kwargs(llm, params, template_kwargs)
-        if stream:
-            for chunk in output:
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                choice = choices[0]
-                delta = choice.get("delta") or {}
-                piece = delta.get("content")
-                if piece:
-                    if first_chunk_at is None:
-                        first_chunk_at = time.perf_counter()
-                    pieces.append(piece)
-                if choice.get("finish_reason"):
-                    finish_reason = choice["finish_reason"]
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-        else:
-            choices = output.get("choices") or []
-            if choices:
-                message = choices[0].get("message") or {}
-                pieces.append(message.get("content") or "")
-                finish_reason = choices[0].get("finish_reason")
-            usage = output.get("usage") or {}
-            first_chunk_at = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if stream:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    chunk = _json.loads(body)
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        choice = choices[0]
+                        delta = choice.get("delta") or {}
+                        piece = delta.get("content")
+                        if piece:
+                            if first_chunk_at is None:
+                                first_chunk_at = time.perf_counter()
+                            pieces.append(piece)
+                        if choice.get("finish_reason"):
+                            finish_reason = choice["finish_reason"]
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                    if chunk.get("timings"):
+                        timings = chunk["timings"]
+            else:
+                output = _json.loads(resp.read().decode("utf-8"))
+                choices = output.get("choices") or []
+                if choices:
+                    message = choices[0].get("message") or {}
+                    pieces.append(message.get("content") or "")
+                    finish_reason = choices[0].get("finish_reason")
+                usage = output.get("usage") or {}
+                timings = output.get("timings") or {}
+                first_chunk_at = time.perf_counter()
     except Exception as exc:  # noqa: BLE001 - recorded before re-raising to the runner
         result["latency_s"] = round(time.perf_counter() - started, 3)
         result["error"] = "{}: {}".format(type(exc).__name__, exc)
@@ -444,32 +579,36 @@ def generate(handle, test, *, max_tokens=None):
 
     if not isinstance(usage, dict):
         usage = {}
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
+    if not isinstance(timings, dict):
+        timings = {}
+
+    prompt_tokens = usage.get("prompt_tokens") or timings.get("prompt_n")
+    completion_tokens = usage.get("completion_tokens") or timings.get("predicted_n")
     if not prompt_tokens:
         prompt_tokens = prompt_tokens_estimate
     if not completion_tokens:
         completion_tokens = handle.token_count(raw_text) if raw_text else 0
 
-    ttft = None
-    if first_chunk_at is not None:
-        ttft = first_chunk_at - started
-    decode_seconds = None
-    if ttft is not None:
-        decode_seconds = total - ttft
+    ttft = (first_chunk_at - started) if first_chunk_at is not None else None
+    decode_seconds = (total - ttft) if ttft is not None else None
 
-    decode_rate = None
-    if decode_seconds and decode_seconds > 0:
+    decode_rate = timings.get("predicted_per_second")
+    if decode_rate is not None:
+        decode_rate = round(float(decode_rate), 2)
+    elif decode_seconds and decode_seconds > 0:
         decode_rate = round(max(completion_tokens - 1, 1) / decode_seconds, 2)
-    prefill_rate = None
-    if ttft and ttft > 0:
+
+    prefill_rate = timings.get("prompt_per_second")
+    if prefill_rate is not None:
+        prefill_rate = round(float(prefill_rate), 2)
+    elif ttft and ttft > 0:
         prefill_rate = round(prompt_tokens / ttft, 2)
 
     result["raw_response"] = raw_text
     result["response"] = answer
     result["reasoning"] = reasoning
     result["prompt_tokens"] = int(prompt_tokens)
-    result["prompt_tokens_estimated"] = not bool(usage.get("prompt_tokens"))
+    result["prompt_tokens_estimated"] = not bool(usage.get("prompt_tokens") or timings.get("prompt_n"))
     result["completion_tokens"] = int(completion_tokens)
     result["latency_s"] = round(total, 3)
     result["ttft_s"] = round(ttft, 3) if ttft is not None else None

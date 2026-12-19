@@ -1,15 +1,26 @@
 # =============================================================================
-# CELL 04 - Runtime dependencies (idempotent, wheel-first)
+# CELL 04 - Runtime dependencies (Python 3.13-safe standalone CUDA llama.cpp)
 # -----------------------------------------------------------------------------
-# Reuses a working install and installs only a prebuilt CUDA wheel otherwise.
-# Source compilation and CPU-only fallback are intentionally disabled.
+# Installs light pure-Python dependencies and provisions a standalone
+# CUDA-enabled llama-server binary (prebuilt Linux CUDA release first, with a
+# controlled, non-repeating source-build fallback). No Python C++ wheel needed.
 # =============================================================================
 
+import hashlib
 import importlib
+import json
+import os
 import platform
 import re
+import shutil
+import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
 
 
 def pip_install(args, timeout=1800):
@@ -39,21 +50,6 @@ def import_or_none(module_name):
         return None
 
 
-def engine_is_cuda_capable():
-    """True when llama_cpp imports and reports GPU offload support."""
-    llama_cpp = import_or_none("llama_cpp")
-    if llama_cpp is None:
-        return False, "llama_cpp not importable"
-    probe = getattr(llama_cpp, "llama_supports_gpu_offload", None)
-    if probe is None:
-        return False, "llama_supports_gpu_offload() missing (old build)"
-    try:
-        supported = bool(probe())
-    except Exception as exc:  # noqa: BLE001
-        return False, "probe failed: {}".format(exc)
-    return supported, "CUDA offload={}".format(supported)
-
-
 def detect_cuda_version():
     """Best-effort CUDA runtime version as 'major.minor'."""
     torch = import_or_none("torch")
@@ -61,10 +57,10 @@ def detect_cuda_version():
         version = getattr(getattr(torch, "version", None), "cuda", None)
         if version:
             return version
-    code, out, _ = run_command([
+    code, _, _ = run_command([
         "nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"])
     if code == 0:
-        code2, smi, _ = run_command(["nvidia-smi"])
+        _, smi, _ = run_command(["nvidia-smi"])
         match = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", smi or "")
         if match:
             return match.group(1)
@@ -76,47 +72,333 @@ def detect_cuda_version():
     return None
 
 
-def pick_wheel_index(cuda_version):
-    indexes = cfg_get("engine.wheel_index_cuda", {}) or {}
-    if not cuda_version:
-        return indexes.get("12.4"), "12.4 (assumed)"
-    major_minor = ".".join(cuda_version.split(".")[:2])
-    if major_minor in indexes:
-        return indexes[major_minor], major_minor
-    numeric = sorted(indexes, key=lambda v: tuple(int(x) for x in v.split(".")))
-    usable = [v for v in numeric if tuple(int(x) for x in v.split(".")) <=
-              tuple(int(x) for x in major_minor.split("."))]
-    chosen = usable[-1] if usable else numeric[0]
-    return indexes[chosen], "{} (nearest to {})".format(chosen, major_minor)
+def binary_install_dir():
+    rel = cfg_get("engine.install_dir", ".llama_cpp_bin")
+    return Path(PROJECT_ROOT) / rel
 
 
-def wheel_compatibility():
-    """Does the py3-none manylinux_2_35 CUDA wheel suit this interpreter/OS?"""
-    version = sys.version_info
-    python_ok = (3, 9) <= (version.major, version.minor) <= (3, 12)
-    libc_name, libc_version = platform.libc_ver()
-    glibc_ok = True
-    if libc_name == "glibc" and libc_version:
-        try:
-            major, minor = [int(part) for part in libc_version.split(".")[:2]]
-            glibc_ok = (major, minor) >= (2, 35)
-        except ValueError:
-            glibc_ok = True
+def _binary_env(binary_dir):
+    env = dict(os.environ)
+    if binary_dir:
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = "{}:{}".format(binary_dir, existing) if existing else str(binary_dir)
+    return env
+
+
+def find_llama_binary():
+    """Locate an existing llama-server executable in install_dir or PATH."""
+    name = cfg_get("engine.binary_name", "llama-server")
+    install_root = binary_install_dir()
+    if install_root.is_dir():
+        direct = install_root / name
+        if direct.is_file():
+            return direct
+        for candidate in sorted(install_root.rglob(name)):
+            if candidate.is_file():
+                return candidate
+    which = shutil.which(name)
+    return Path(which) if which else None
+
+
+def verify_binary_architecture(binary_path):
+    """Verify the executable matches the host OS/CPU architecture."""
+    path = Path(binary_path)
+    if not path.is_file():
+        return False, "binary missing"
+    if platform.system() != "Linux":
+        return True, "non-Linux host ({})".format(platform.system())
+    try:
+        header = path.read_bytes()[:20]
+    except OSError as exc:
+        return False, "cannot read binary header: {}".format(exc)
+    if len(header) < 20 or header[:4] != b"\x7fELF":
+        return False, "not a valid Linux ELF executable"
+    elf_class = header[4]
+    if elf_class != 2:
+        return False, "expected 64-bit ELF (class=2), got class={}".format(elf_class)
+    e_machine = struct.unpack("<H", header[18:20])[0]
+    machine = platform.machine().lower()
+    expected = 0x3E if machine in ("x86_64", "amd64") else (0xB7 if machine in ("aarch64", "arm64") else None)
+    if expected is not None and e_machine != expected:
+        return False, "ELF e_machine=0x{:x} does not match host {}".format(e_machine, machine)
+    return True, "64-bit ELF matches {}".format(machine)
+
+
+CUDA_MARKERS = ("cuda", "ggml_cuda", "cublas", "nvidia", "tesla", "device 0:")
+
+
+def _run_binary_probe(binary_path, args, timeout=20):
+    binary_dir = str(Path(binary_path).parent)
+    try:
+        done = subprocess.run(
+            [str(binary_path)] + list(args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=_binary_env(binary_dir),
+        )
+        return done.returncode, done.stdout or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+
+
+def verify_llama_binary(binary_path):
+    """Verify architecture, executable integrity, driver libs, and CUDA device support."""
+    path = Path(binary_path) if binary_path else None
     report = {
+        "ok": False,
+        "binary_path": str(path) if path else None,
+        "binary_dir": str(path.parent) if path else None,
+        "version": None,
+        "architecture_ok": False,
+        "driver_compatible": False,
+        "cuda_capable": False,
+        "cuda_mentioned_in_system_info": False,
+        "devices": [],
+        "system_info_excerpt": None,
+        "reason": "",
+    }
+    if path is None or not path.is_file():
+        report["reason"] = "llama-server binary not found"
+        return report
+
+    if platform.system() == "Linux" and not os.access(path, os.X_OK):
+        try:
+            path.chmod(path.stat().st_mode | 0o755)
+        except OSError:
+            pass
+
+    arch_ok, arch_detail = verify_binary_architecture(path)
+    report["architecture_ok"] = arch_ok
+    if not arch_ok:
+        report["reason"] = "architecture check failed: {}".format(arch_detail)
+        return report
+
+    if platform.system() == "Linux" and shutil.which("ldd"):
+        try:
+            ldd_done = subprocess.run(
+                ["ldd", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=15, check=False, env=_binary_env(path.parent),
+            )
+            missing_libs = [
+                line.strip() for line in (ldd_done.stdout or "").splitlines()
+                if "not found" in line.lower()
+            ]
+            if missing_libs:
+                report["reason"] = "missing shared libraries: {}".format("; ".join(missing_libs[:3]))
+                return report
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    ver_code, ver_out = _run_binary_probe(path, ["--version"], timeout=15)
+    if ver_code != 0:
+        report["reason"] = "llama-server --version failed ({}): {}".format(ver_code, ver_out.strip()[:200])
+        return report
+    ver_lines = [line.strip() for line in ver_out.splitlines() if line.strip()]
+    report["version"] = ver_lines[0][:120] if ver_lines else "unknown"
+    report["driver_compatible"] = True
+
+    dev_code, dev_out = _run_binary_probe(path, ["--list-devices"], timeout=20)
+    if dev_code != 0:
+        report["reason"] = "llama-server --list-devices failed ({}): {}".format(dev_code, dev_out.strip()[:200])
+        return report
+
+    lines = [line.strip() for line in dev_out.splitlines() if line.strip()]
+    report["system_info_excerpt"] = " | ".join(lines)[:600]
+    lowered = dev_out.lower()
+    report["cuda_mentioned_in_system_info"] = any(marker in lowered for marker in CUDA_MARKERS)
+    cuda_devices = [
+        line for line in lines
+        if "cuda" in line.lower() or "tesla" in line.lower() or "nvidia" in line.lower()
+    ]
+    report["devices"] = cuda_devices[:4]
+    report["cuda_capable"] = bool(cuda_devices) or ("ggml_cuda" in lowered)
+    if not report["cuda_capable"]:
+        report["reason"] = "no CUDA device reported by --list-devices ({})".format(
+            report["system_info_excerpt"] or "empty output")
+        return report
+
+    report["ok"] = True
+    report["reason"] = "verified CUDA binary ({})".format(report["version"])
+    return report
+
+
+def _parse_ver_tuple(text):
+    return tuple(int(part) for part in str(text).split(".")[:2])
+
+
+def select_cuda_release_asset(release_json, cuda_version, machine=None):
+    """Pick the best Linux CUDA tarball from a ggml-org/llama.cpp GitHub release."""
+    machine = (machine or platform.machine()).lower()
+    arch_tag = "arm64" if machine in ("aarch64", "arm64") else "x64"
+    assets = release_json.get("assets") or []
+    candidates = []
+    pattern = re.compile(r"bin-ubuntu-cuda-([0-9]+\.[0-9]+)-" + re.escape(arch_tag) + r"\.tar\.gz$")
+    for asset in assets:
+        name = asset.get("name", "")
+        match = pattern.search(name)
+        if match:
+            candidates.append((_parse_ver_tuple(match.group(1)), match.group(1), asset))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda item: item[0])
+    if cuda_version:
+        target = _parse_ver_tuple(cuda_version)
+        usable = [item for item in candidates if item[0] <= target]
+        chosen = usable[-1] if usable else candidates[0]
+    else:
+        cu12 = [item for item in candidates if item[0][0] == 12]
+        chosen = cu12[-1] if cu12 else candidates[0]
+    return chosen[2], chosen[1]
+
+
+def _fetch_release_metadata():
+    repo = cfg_get("engine.repo", "ggml-org/llama.cpp")
+    pin = str(cfg_get("engine.pin_version", "latest") or "latest")
+    if pin == "latest":
+        url = "https://api.github.com/repos/{}/releases/latest".format(repo)
+    else:
+        url = "https://api.github.com/repos/{}/releases/tags/{}".format(repo, pin)
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "colab-llm-benchmark"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _verify_asset_digest(file_path, asset):
+    digest = str(asset.get("digest") or "")
+    if not digest.startswith("sha256:"):
+        return True
+    expected = digest.split(":", 1)[1].strip().lower()
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    actual = hasher.hexdigest().lower()
+    if actual != expected:
+        raise RuntimeError(
+            "SHA-256 mismatch for {}: expected {}, got {}".format(
+                asset.get("name"), expected, actual))
+    return True
+
+
+def install_prebuilt_llama_binary(cuda_version):
+    """Download and verify a prebuilt Linux CUDA llama-server release."""
+    release = _fetch_release_metadata()
+    asset, cuda_label = select_cuda_release_asset(release, cuda_version)
+    if asset is None:
+        return None, "no matching Ubuntu CUDA release asset for {}".format(platform.machine())
+
+    dest_dir = binary_install_dir()
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir, ignore_errors=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    url = asset["browser_download_url"]
+    LOG.info("Downloading prebuilt CUDA llama.cpp release %s (%s)",
+             release.get("tag_name"), asset.get("name"))
+    with tempfile.TemporaryDirectory(prefix="llama_dl_") as tmp:
+        archive_path = Path(tmp) / asset["name"]
+        req = urllib.request.Request(url, headers={"User-Agent": "colab-llm-benchmark"})
+        with urllib.request.urlopen(req, timeout=300) as resp, open(archive_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        _verify_asset_digest(archive_path, asset)
+        with tarfile.open(archive_path, "r:gz") as tar:
+            tar.extractall(dest_dir)
+
+    binary = find_llama_binary()
+    if binary is None:
+        return None, "extracted archive {} did not contain llama-server".format(asset["name"])
+    verification = verify_llama_binary(binary)
+    if not verification["ok"]:
+        return None, verification["reason"]
+    return verification, "installed prebuilt CUDA release {} (CUDA {})".format(
+        release.get("tag_name"), cuda_label)
+
+
+def build_llama_from_source():
+    """Controlled, non-repeating CUDA source build fallback for llama-server."""
+    dest_dir = binary_install_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    marker_path = dest_dir / ".build_state.json"
+    cmake_args = str(cfg_get(
+        "engine.source_build_cmake_args",
+        "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_BUILD_SERVER=ON",
+    ))
+    if marker_path.is_file():
+        try:
+            prev = json.loads(marker_path.read_text(encoding="utf-8"))
+            if prev.get("cmake_args") == cmake_args and prev.get("status") == "failed":
+                return None, "source build skipped (previous attempt with same flags failed)"
+        except (ValueError, OSError):
+            pass
+
+    repo = cfg_get("engine.repo", "ggml-org/llama.cpp")
+    timeout = int(cfg_get("engine.source_build_timeout_seconds", 1800))
+    LOG.info("Starting controlled llama.cpp CUDA source build (one-time fallback)...")
+    with tempfile.TemporaryDirectory(prefix="llama_src_") as tmp:
+        src_dir = Path(tmp) / "llama.cpp"
+        build_dir = src_dir / "build"
+        clone = subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/{}.git".format(repo), str(src_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, check=False,
+        )
+        if clone.returncode != 0:
+            marker_path.write_text(json.dumps({"cmake_args": cmake_args, "status": "failed"}))
+            return None, "git clone failed: {}".format((clone.stdout or "")[-200:])
+
+        cfg_cmd = ["cmake", "-B", str(build_dir), "-S", str(src_dir)] + cmake_args.split()
+        cfg_done = subprocess.run(
+            cfg_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=300, check=False,
+        )
+        if cfg_done.returncode != 0:
+            marker_path.write_text(json.dumps({"cmake_args": cmake_args, "status": "failed"}))
+            return None, "cmake configure failed: {}".format((cfg_done.stdout or "")[-300:])
+
+        jobs = str(max(1, (os.cpu_count() or 2)))
+        build_done = subprocess.run(
+            ["cmake", "--build", str(build_dir), "--target", "llama-server", "-j", jobs],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=timeout, check=False,
+        )
+        if build_done.returncode != 0:
+            marker_path.write_text(json.dumps({"cmake_args": cmake_args, "status": "failed"}))
+            return None, "cmake build failed: {}".format((build_done.stdout or "")[-300:])
+
+        for artifact in build_dir.rglob("llama-server"):
+            if artifact.is_file():
+                shutil.copy2(artifact, dest_dir / "llama-server")
+                break
+        for lib in build_dir.rglob("*.so*"):
+            if lib.is_file():
+                shutil.copy2(lib, dest_dir / lib.name)
+
+    binary = find_llama_binary()
+    verification = verify_llama_binary(binary)
+    if not verification["ok"]:
+        marker_path.write_text(json.dumps({"cmake_args": cmake_args, "status": "failed"}))
+        return None, verification["reason"]
+    marker_path.write_text(json.dumps({"cmake_args": cmake_args, "status": "ok"}))
+    return verification, "built llama-server from source with CUDA"
+
+
+def runtime_compatibility():
+    """Verify the host runtime supports standalone CUDA llama-server (Python 3.10-3.13+)."""
+    version = sys.version_info
+    python_ok = (version.major, version.minor) >= (3, 10)
+    machine = platform.machine().lower()
+    arch_ok = machine in ("x86_64", "amd64", "aarch64", "arm64")
+    return {
         "python": "{}.{}".format(version.major, version.minor),
         "python_supported": python_ok,
-        "glibc": libc_version or "unknown",
-        "glibc_supports_manylinux_2_35": glibc_ok,
-        "wheel_tag_expected": "py3-none-manylinux_2_35_x86_64",
-        "compatible": bool(python_ok and glibc_ok),
+        "machine": machine,
+        "compatible": bool(python_ok and arch_ok),
     }
-    if not python_ok:
-        LOG.warning("Python %s is outside the tested 3.9-3.12 range for the pinned "
-                    "prebuilt CUDA wheel.", report["python"])
-    if not glibc_ok:
-        LOG.warning("glibc %s is older than 2.35, so the manylinux_2_35 wheel cannot be "
-                    "used; setup will not attempt a source build.", report["glibc"])
-    return report
 
 
 DEPENDENCY_REPORT = {"actions": [], "skipped": []}
@@ -129,150 +411,99 @@ _LIGHT_REQUIREMENTS = [
     ("ipywidgets", "ipywidgets>=8,<9"),
 ]
 
+missing_light = [spec for module, spec in _LIGHT_REQUIREMENTS if import_or_none(module) is None]
+if missing_light:
+    ok, detail = pip_install(missing_light + ["--quiet"], timeout=900)
+    if not ok:
+        raise RuntimeError(
+            "Could not install required notebook dependencies ({}). Details: {}"
+            .format(", ".join(missing_light), detail))
+    DEPENDENCY_REPORT["actions"].append("installed {}".format(", ".join(missing_light)))
+else:
+    DEPENDENCY_REPORT["skipped"].append("light deps already present")
+
+# --------------------------------------------------------------------------- #
+# 2. Standalone CUDA inference binary (llama-server)
+# --------------------------------------------------------------------------- #
+VERIFIED_ENGINE = None
+
 if GPU is None:
-    LOG.warning("No GPU: skipping CUDA inference-engine installation entirely.")
+    LOG.warning("No GPU: skipping CUDA llama-server installation.")
     DEPENDENCY_REPORT["actions"].append("skipped engine install (no GPU)")
 else:
-    missing = [spec for module, spec in _LIGHT_REQUIREMENTS if import_or_none(module) is None]
-    if missing:
-        ok, detail = pip_install(missing + ["--quiet"], timeout=900)
-        if not ok:
-            raise RuntimeError(
-                "Could not install required notebook dependencies ({}). Details: {}"
-                .format(", ".join(missing), detail))
-        DEPENDENCY_REPORT["actions"].append(
-            "installed {}".format(", ".join(missing)))
-    else:
-        DEPENDENCY_REPORT["skipped"].append("light deps already present")
+    existing_bin = find_llama_binary()
+    if existing_bin is not None and cfg_get("engine.skip_install_if_cuda_capable", True):
+        check_existing = verify_llama_binary(existing_bin)
+        if check_existing["ok"]:
+            VERIFIED_ENGINE = check_existing
+            VERIFIED_ENGINE["install_source"] = "reused"
+            LOG.info("llama-server already CUDA-capable (%s) - install skipped",
+                     check_existing["version"])
+            DEPENDENCY_REPORT["skipped"].append("llama-server {}".format(check_existing["version"]))
+        else:
+            LOG.warning("Existing llama-server failed verification (%s); reinstalling.",
+                        check_existing["reason"])
 
-    # ----------------------------------------------------------------------- #
-    # 2. Inference engine: reuse a CUDA-capable build, else install a wheel
-    # ----------------------------------------------------------------------- #
-    capable, reason = engine_is_cuda_capable()
-    pin = cfg_get("engine.pin_version", "0.3.37")
-    if capable and cfg_get("engine.skip_install_if_cuda_capable", True):
-        LOG.info("llama-cpp-python already CUDA-capable (%s) - install skipped", reason)
-        DEPENDENCY_REPORT["skipped"].append("llama-cpp-python {}".format(reason))
-    else:
+    if VERIFIED_ENGINE is None:
         cuda_version = detect_cuda_version()
-        index, label = pick_wheel_index(cuda_version)
-        installed_ok = False
-
-        compatibility = wheel_compatibility()
-        if not compatibility["compatible"]:
-            raise RuntimeError(
-                "The prebuilt CUDA wheel requires a supported Python/glibc runtime "
-                "(Python 3.9-3.12 and glibc 2.35+). Start a standard Colab T4 runtime.")
-
-        if index:
-            ok, detail = pip_install(
-                ["llama-cpp-python=={}".format(pin), "--index-url", index,
-                 "--extra-index-url", "https://pypi.org/simple",
-                 "--only-binary=:all:", "--no-cache-dir", "--force-reinstall",
-                 "--quiet"],
-                timeout=1800,
-            )
-            importlib.invalidate_caches()
-            if ok and engine_is_cuda_capable()[0]:
-                installed_ok = True
-                DEPENDENCY_REPORT["actions"].append(
-                    "installed prebuilt wheel llama-cpp-python=={} (CUDA {})".format(pin, label))
-            elif ok:
-                LOG.warning("wheel installed but CUDA offload still unavailable (%s)",
-                            engine_is_cuda_capable()[1])
-
-        if not installed_ok:
-            raise RuntimeError(
-                "Could not install a prebuilt CUDA-enabled llama-cpp-python wheel from "
-                "{}. No source build or CPU-only fallback was attempted. Check the "
-                "runtime CUDA version and use a supported Colab GPU runtime. Details: {}"
-                .format(index, detail if index else "no compatible wheel index"))
-
-# --------------------------------------------------------------------------- #
-# 4. CUDA evidence: an import is not proof that the GPU is being used
-# --------------------------------------------------------------------------- #
-CUDA_MARKERS = ("cuda : 1", "cuda0", "ggml_cuda", "cublas", "device 0:", "load_backend: loaded CUDA")
-
-
-def engine_cuda_evidence(llama_cpp_module=None):
-    """Inspect the compiled backend and report what it says about CUDA.
-
-    `llama_supports_gpu_offload()` only proves the wheel was *compiled* with a
-    GPU backend. `llama_print_system_info()` additionally lists the devices the
-    backend can actually see, which is the closest thing to proof of use before
-    a model is loaded. Real-use proof comes from the VRAM delta after loading.
-    """
-    module = llama_cpp_module if llama_cpp_module is not None else import_or_none("llama_cpp")
-    evidence = {
-        "compiled_with_gpu": None,
-        "system_info": None,
-        "system_info_excerpt": None,
-        "cuda_mentioned": False,
-        "devices": [],
-        "source": None,
-    }
-    if module is None:
-        return evidence
-    probe = getattr(module, "llama_supports_gpu_offload", None)
-    if probe is not None:
+        prebuilt_exc = None
         try:
-            evidence["compiled_with_gpu"] = bool(probe())
-            evidence["source"] = "llama_supports_gpu_offload()"
-        except Exception:  # noqa: BLE001
-            evidence["compiled_with_gpu"] = None
-    info_fn = getattr(module, "llama_print_system_info", None)
-    if info_fn is not None:
-        try:
-            raw = info_fn()
-            text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-            evidence["system_info"] = text
-            evidence["system_info_excerpt"] = " | ".join(
-                line.strip() for line in text.splitlines() if line.strip())[:600]
-            lowered = text.lower()
-            evidence["cuda_mentioned"] = any(m.lower() in lowered for m in CUDA_MARKERS)
-            evidence["devices"] = [line.strip() for line in text.splitlines()
-                                   if "device" in line.lower()][:4]
-        except Exception as exc:  # noqa: BLE001 - informational only
-            evidence["system_info_excerpt"] = "unavailable: {}".format(exc)
-    return evidence
+            verified, detail = install_prebuilt_llama_binary(cuda_version)
+        except (OSError, urllib.error.URLError, RuntimeError, tarfile.TarError) as exc:
+            verified, detail = None, str(exc)
+            prebuilt_exc = exc
 
+        if verified is not None:
+            VERIFIED_ENGINE = verified
+            VERIFIED_ENGINE["install_source"] = "prebuilt_cuda_release"
+            DEPENDENCY_REPORT["actions"].append(detail)
+        elif cfg_get("engine.allow_source_build_fallback", True):
+            LOG.warning("Prebuilt CUDA binary unavailable (%s); trying controlled source build.",
+                        detail)
+            built, build_detail = build_llama_from_source()
+            if built is not None:
+                VERIFIED_ENGINE = built
+                VERIFIED_ENGINE["install_source"] = "source_build"
+                DEPENDENCY_REPORT["actions"].append(build_detail)
+            else:
+                raise RuntimeError(
+                    "Could not provision a CUDA-enabled llama-server binary. "
+                    "Prebuilt error: {}. Source build error: {}."
+                    .format(detail or prebuilt_exc, build_detail))
+        else:
+            raise RuntimeError(
+                "Could not install a prebuilt CUDA-enabled llama-server binary: {}"
+                .format(detail or prebuilt_exc))
 
 # --------------------------------------------------------------------------- #
-# 3. Post-install verification
+# 3. Post-install verification & ENGINE metadata
 # --------------------------------------------------------------------------- #
 ENGINE = {}
-llama_cpp = import_or_none("llama_cpp")
-if llama_cpp is not None:
+if VERIFIED_ENGINE is not None:
     ENGINE = {
-        "version": getattr(llama_cpp, "__version__", None),
-        "cuda_offload": bool(getattr(llama_cpp, "llama_supports_gpu_offload", lambda: False)()),
         "backend": "llama.cpp",
-        "chat_handlers": sorted(
-            name for name in dir(llama_cpp.llama_chat_format)
-            if "chat_format" in name.lower()) if hasattr(llama_cpp, "llama_chat_format") else [],
+        "mode": "llama-server",
+        "version": VERIFIED_ENGINE.get("version"),
+        "binary_path": VERIFIED_ENGINE.get("binary_path"),
+        "binary_dir": VERIFIED_ENGINE.get("binary_dir"),
+        "install_source": VERIFIED_ENGINE.get("install_source"),
+        "cuda_offload": bool(VERIFIED_ENGINE.get("cuda_capable")),
+        "cuda_compiled": bool(VERIFIED_ENGINE.get("cuda_capable")),
+        "cuda_devices": list(VERIFIED_ENGINE.get("devices") or []),
+        "cuda_mentioned_in_system_info": bool(VERIFIED_ENGINE.get("cuda_mentioned_in_system_info")),
+        "system_info_excerpt": VERIFIED_ENGINE.get("system_info_excerpt"),
+        "architecture_ok": bool(VERIFIED_ENGINE.get("architecture_ok")),
+        "driver_compatible": bool(VERIFIED_ENGINE.get("driver_compatible")),
+        "runtime_compatibility": runtime_compatibility(),
+        "note": ("llama-server CUDA device listing proves CUDA backend availability; "
+                 "actual offload is verified by VRAM delta after a model is loaded"),
     }
-    ENGINE["cuda_evidence"] = engine_cuda_evidence(llama_cpp)
-    ENGINE["cuda_compiled"] = ENGINE["cuda_evidence"]["compiled_with_gpu"]
-    ENGINE["cuda_devices"] = ENGINE["cuda_evidence"]["devices"]
-    ENGINE["cuda_mentioned_in_system_info"] = ENGINE["cuda_evidence"]["cuda_mentioned"]
-    ENGINE["system_info_excerpt"] = ENGINE["cuda_evidence"]["system_info_excerpt"]
-    ENGINE["wheel_compatibility"] = wheel_compatibility()
-    ENGINE["note"] = ("cuda_offload only proves the build supports GPU offload; "
-                      "actual offload is verified after a model is loaded")
-    LOG.info("engine: llama-cpp-python %s | compiled GPU support=%s | CUDA in system info=%s",
-             ENGINE["version"], ENGINE["cuda_offload"],
-             ENGINE["cuda_mentioned_in_system_info"])
+    LOG.info("engine: %s | source=%s | CUDA devices=%s",
+             ENGINE["version"], ENGINE["install_source"], len(ENGINE["cuda_devices"]))
     for device in ENGINE["cuda_devices"]:
         LOG.info("  backend device: %s", device)
-    LOG.info("wheel compatibility: python=%s glibc=%s compatible=%s",
-             ENGINE["wheel_compatibility"]["python"],
-             ENGINE["wheel_compatibility"]["glibc"],
-             ENGINE["wheel_compatibility"]["compatible"])
-    if not ENGINE["cuda_offload"]:
-        LOG.warning("Engine has no CUDA offload; inference would run on CPU and the "
-                    "timing numbers would not describe the T4.")
 else:
-    LOG.warning("llama_cpp unavailable - download and scoring cells still work, "
+    LOG.warning("llama-server unavailable - download and scoring cells still work, "
                 "generation does not.")
 
 ENV["engine"] = ENGINE

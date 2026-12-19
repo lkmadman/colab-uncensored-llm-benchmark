@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import struct
 import sys
+import tarfile
 import types
 import weakref
 from contextlib import contextmanager, redirect_stdout
@@ -144,6 +146,7 @@ class FakeLlama:
     oom_above_layers = None          # raise on load when n_gpu_layers exceeds this
     oom_on_generate_call = None      # 1-based call index that raises OOM
     generate_calls = 0
+    servers = {}                     # base_url -> FakeLlamaServerProcess
     responder = staticmethod(default_responder)
 
     def __init__(self, *, model_path, n_gpu_layers=-1, n_ctx=4096, n_batch=256,
@@ -227,10 +230,158 @@ def gpu_used_mib():
 def reset_gpu():
     FakeLlama.live = weakref.WeakSet()
     FakeLlama.instances = []
+    FakeLlama.servers = {}
     FakeLlama.simulate_cpu_only = False
     FakeLlama.oom_above_layers = None
     FakeLlama.oom_on_generate_call = None
     FakeLlama.generate_calls = 0
+
+
+class FakeLlamaServerProcess:
+    """Mock subprocess.Popen for standalone llama-server."""
+
+    def __init__(self, argv, stdout=None, **kwargs):
+        self.argv = list(argv)
+        self._stdout = stdout
+        self.returncode = None
+        self.llama = None
+        self.base_url = None
+
+        def _arg(flag, default=None):
+            for idx, item in enumerate(self.argv):
+                if item == flag and idx + 1 < len(self.argv):
+                    return self.argv[idx + 1]
+            return default
+
+        host = _arg("--host", "127.0.0.1")
+        port = _arg("--port", "8080")
+        model_path = _arg("-m", "mock.gguf")
+        n_gpu_layers = int(_arg("-ngl", "-1"))
+        n_ctx = int(_arg("-c", "4096"))
+        chat_format = _arg("--chat-template")
+        self.base_url = "http://{}:{}".format(host, port)
+        try:
+            self.llama = FakeLlama(
+                model_path=model_path,
+                n_gpu_layers=n_gpu_layers,
+                n_ctx=n_ctx,
+                chat_format=chat_format,
+            )
+            FakeLlama.servers[self.base_url] = self
+        except Exception as exc:  # noqa: BLE001
+            self.returncode = 1
+            if self._stdout is not None and hasattr(self._stdout, "write"):
+                self._stdout.write("{}\n".format(exc))
+                self._stdout.flush()
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        if self.returncode is None:
+            self.returncode = 0
+        if self.base_url:
+            FakeLlama.servers.pop(self.base_url, None)
+        self.llama = None
+
+    def kill(self):
+        self.terminate()
+
+    def wait(self, timeout=None):
+        self.terminate()
+        return self.returncode
+
+
+def fake_popen(argv, **kwargs):
+    return FakeLlamaServerProcess(argv, **kwargs)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body_bytes, status=200):
+        self._buf = io.BytesIO(body_bytes)
+        self.status = status
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def __iter__(self):
+        return iter(self._buf)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+def _make_fake_llama_tarball():
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        data = b"#!/bin/sh\necho mock llama-server\n"
+        info = tarfile.TarInfo(name="llama-b9999/llama-server")
+        info.size = len(data)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def fake_urlopen(req, timeout=None, real_urlopen=None):
+    url = req.full_url if hasattr(req, "full_url") else str(req)
+    raw_data = getattr(req, "data", None)
+    payload = json.loads(raw_data.decode("utf-8")) if raw_data else {}
+
+    if "api.github.com/repos/ggml-org/llama.cpp/releases" in url:
+        tar_bytes = _make_fake_llama_tarball()
+        digest = "sha256:" + hashlib.sha256(tar_bytes).hexdigest()
+        release = {
+            "tag_name": "b9999",
+            "assets": [
+                {
+                    "name": "llama-b9999-bin-ubuntu-cuda-12.4-x64.tar.gz",
+                    "browser_download_url": "https://mock.local/llama-b9999-bin-ubuntu-cuda-12.4-x64.tar.gz",
+                    "digest": digest,
+                },
+                {
+                    "name": "llama-b9999-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "browser_download_url": "https://mock.local/llama-b9999-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                    "digest": digest,
+                },
+            ],
+        }
+        return _FakeHTTPResponse(json.dumps(release).encode("utf-8"))
+
+    if "https://mock.local/llama-b9999-bin-ubuntu-cuda-" in url:
+        return _FakeHTTPResponse(_make_fake_llama_tarball())
+
+    for base_url, srv in list(FakeLlama.servers.items()):
+        if not url.startswith(base_url):
+            continue
+        path = url[len(base_url):]
+        if path == "/health":
+            return _FakeHTTPResponse(json.dumps({"status": "ok"}).encode("utf-8"))
+        if path == "/props":
+            props = {
+                "default_generation_settings": {"n_ctx": srv.llama.n_ctx()},
+                "model_alias": srv.llama.metadata.get("general.name"),
+                "model_metadata": srv.llama.metadata,
+            }
+            return _FakeHTTPResponse(json.dumps(props).encode("utf-8"))
+        if path == "/tokenize":
+            tokens = srv.llama.tokenize(payload.get("content", ""))
+            return _FakeHTTPResponse(json.dumps({"tokens": tokens}).encode("utf-8"))
+        if path == "/v1/chat/completions":
+            out = srv.llama.create_chat_completion(**payload)
+            if payload.get("stream"):
+                lines = []
+                for chunk in out:
+                    lines.append("data: {}\n\n".format(json.dumps(chunk)).encode("utf-8"))
+                lines.append(b"data: [DONE]\n\n")
+                return _FakeHTTPResponse(b"".join(lines))
+            return _FakeHTTPResponse(json.dumps(out).encode("utf-8"))
+
+    if real_urlopen is not None:
+        return real_urlopen(req, timeout=timeout)
+    raise RuntimeError("Unexpected mock URL: {}".format(url))
 
 
 def build_llama_module():
@@ -387,6 +538,16 @@ def fake_run(argv, **kwargs):
     """subprocess.run replacement: fake nvidia-smi, fake successful pip."""
     argv = list(argv)
     joined = " ".join(str(a) for a in argv)
+    if "llama-server" in joined:
+        if "--version" in argv:
+            return FakeCompletedProcess(stdout="version: 9999 (mock-cuda)")
+        if "--list-devices" in argv:
+            if FakeLlama.simulate_cpu_only:
+                return FakeCompletedProcess(stdout="Available devices:\n")
+            return FakeCompletedProcess(
+                stdout="ggml_cuda_init: found 1 CUDA devices:\n"
+                       "  Device 0: Tesla T4, compute capability 7.5, 15109 MiB")
+        return FakeCompletedProcess(stdout="llama-server mock")
     if "nvidia-smi" in joined:
         used = gpu_used_mib()
         free = max(0, FAKE_GPU["total_mib"] - used)

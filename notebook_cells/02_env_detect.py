@@ -89,8 +89,8 @@ ENV = {
     "packages": {
         name: package_version(name)
         for name in (
-            "llama-cpp-python",
             "huggingface_hub",
+            "ipywidgets",
             "numpy",
             "pandas",
             "torch",
@@ -106,8 +106,8 @@ LOG.info("  platform=%s", ENV["platform"])
 LOG.info("  cpu=%s ram=%sGB", ENV["cpu_count"], ENV["ram_total_gb"])
 LOG.info("  disk free: project=%sGB content=%sGB",
          ENV["disk_free_gb_project"], ENV["disk_free_gb_content"])
-LOG.info("  llama-cpp-python=%s hf_hub=%s",
-         ENV["packages"]["llama-cpp-python"], ENV["packages"]["huggingface_hub"])
+LOG.info("  hf_hub=%s ipywidgets=%s",
+         ENV["packages"]["huggingface_hub"], ENV["packages"]["ipywidgets"])
 
 if not IN_COLAB:
     LOG.warning("Not running inside Google Colab. GPU steps will fail unless this is "

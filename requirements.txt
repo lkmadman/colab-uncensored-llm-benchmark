@@ -1,25 +1,20 @@
 # Runtime requirements for the Colab Uncensored LLM Benchmark Lab.
 #
 # IMPORTANT
-#   * On Google Colab, do not run `pip install -r requirements.txt` by hand.
-#     Setup prioritizes the CUDA wheel index matching the runtime, accepts only
-#     prebuilt wheels, and skips installation when a working CUDA build exists.
+#   * On Google Colab (including Python 3.13+), the inference engine is a
+#     standalone CUDA-enabled `llama-server` binary from `ggml-org/llama.cpp`
+#     communicating over localhost HTTP (`127.0.0.1`), so no Python-version-
+#     specific `llama-cpp-python` wheel is required.
+#   * Setup 04 provisions a verified prebuilt Linux CUDA `llama-server` binary
+#     (with a controlled, non-repeating CUDA source-build fallback) and installs
+#     only missing pure-Python dependencies.
 #   * Local development needs none of this: the validation harness uses stdlib
 #     Python plus mocks, and no model weights are ever downloaded locally.
-#
-# Python 3.10 - 3.12 (Colab runtime). The CUDA wheel for 0.3.37 is py3-none,
-# so the same pin works for any of those interpreters.
-
-# Inference engine. The notebook installs the CUDA wheel build of this pin:
-#   pip install "llama-cpp-python==0.3.37" \
-#       --index-url https://abetlen.github.io/llama-cpp-python/whl/cu124 \
-#       --extra-index-url https://pypi.org/simple --only-binary=:all:
-llama-cpp-python==0.3.37
 
 # Model download, caching and resumable transfers.
 huggingface_hub>=0.25,<2
 ipywidgets>=8,<9
 
-# Already present in every Colab GPU runtime; listed so the pins are explicit.
+# Already present in every Colab GPU runtime; listed so the context is explicit.
 # torch (CUDA build) - used only for optional VRAM telemetry and CUDA detection.
 # numpy, pandas - provided by the runtime, not installed by the notebook.

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,13 +45,12 @@ def load_notebook_cells():
 
 
 def install_mocks():
-    """Patch sys.modules and subprocess for the duration of the harness."""
+    """Patch sys.modules, subprocess, and urllib for the duration of the harness."""
     originals = {name: sys.modules.get(name) for name in
-                 ("torch", "llama_cpp", "huggingface_hub", "numpy", "pandas",
+                 ("torch", "huggingface_hub", "numpy", "pandas",
                   "tqdm", "psutil", "google", "google.colab", "ipywidgets", "IPython",
                   "IPython.display")}
     sys.modules["torch"] = mocks.build_torch_module()
-    sys.modules["llama_cpp"] = mocks.build_llama_module()
     sys.modules["huggingface_hub"] = mocks.build_hf_module()
     for stub in ("numpy", "pandas", "tqdm", "psutil"):
         sys.modules[stub] = mocks.build_stub_module(stub)
@@ -65,12 +65,21 @@ def install_mocks():
     sys.modules["google"] = google_module
     sys.modules["google.colab"] = colab_module
     real_run = subprocess.run
+    real_popen = subprocess.Popen
+    real_urlopen = urllib.request.urlopen
     subprocess.run = mocks.fake_run
-    return originals, real_run
+    subprocess.Popen = mocks.fake_popen
+    urllib.request.urlopen = lambda req, timeout=None: mocks.fake_urlopen(
+        req, timeout=timeout, real_urlopen=real_urlopen
+    )
+    return originals, (real_run, real_popen, real_urlopen)
 
 
-def restore_mocks(originals, real_run):
+def restore_mocks(originals, real_hooks):
+    real_run, real_popen, real_urlopen = real_hooks
     subprocess.run = real_run
+    subprocess.Popen = real_popen
+    urllib.request.urlopen = real_urlopen
     for name, module in originals.items():
         if module is None:
             sys.modules.pop(name, None)
@@ -740,85 +749,72 @@ def finish():
     return 0 if not failed else 1
 
 
-def scenario_wheel_compatibility(ns):
-    """Verify wheel_compatibility exists, checks Python/glibc, and fails clearly."""
-    import platform as _platform
+def scenario_standalone_engine_and_py313(ns):
+    """Verify standalone llama-server, Python 3.13 compatibility, and CUDA checks."""
     from types import SimpleNamespace
 
-    fn = ns.get("wheel_compatibility")
-    check("wheel_compatibility exists", fn is not None)
-    check("wheel_compatibility is callable", callable(fn))
-    if not callable(fn):
-        return
+    check("llama_cpp is not required or imported", "llama_cpp" not in sys.modules)
+    engine = ns.get("ENGINE") or {}
+    check("ENGINE uses standalone llama-server",
+          engine.get("backend") == "llama.cpp"
+          and engine.get("mode") == "llama-server"
+          and bool(engine.get("binary_path"))
+          and engine.get("cuda_offload") is True
+          and engine.get("architecture_ok") is True
+          and engine.get("driver_compatible") is True,
+          engine)
 
-    report = fn()
-    expected_keys = {
-        "python", "python_supported", "glibc",
-        "glibc_supports_manylinux_2_35", "wheel_tag_expected", "compatible",
-    }
-    check("wheel_compatibility returns expected structure",
-          isinstance(report, dict) and expected_keys.issubset(report.keys()),
-          report)
-
-    orig_version_info = sys.version_info
-    orig_libc_ver = _platform.libc_ver
-    try:
-        sys.version_info = SimpleNamespace(major=3, minor=13, micro=0)
-        _platform.libc_ver = lambda: ("glibc", "2.35")
-        py313 = fn()
-        check("Python 3.13 is marked unsupported by wheel_compatibility",
-              py313["python"] == "3.13"
-              and py313["python_supported"] is False
-              and py313["compatible"] is False,
-              py313)
-
-        sys.version_info = SimpleNamespace(major=3, minor=11, micro=0)
-        _platform.libc_ver = lambda: ("glibc", "2.35")
-        py311 = fn()
-        check("Python 3.11 + glibc 2.35 is marked compatible",
-              py311["python"] == "3.11"
-              and py311["python_supported"] is True
-              and py311["compatible"] is True,
-              py311)
-
-        _platform.libc_ver = lambda: ("glibc", "2.31")
-        old_glibc = fn()
-        check("older glibc (<2.35) is marked incompatible",
-              old_glibc["glibc_supports_manylinux_2_35"] is False
-              and old_glibc["compatible"] is False,
-              old_glibc)
-
-        # Exercise the 04_deps install branch when llama_cpp is missing on Python 3.13
-        deps_cell = next(
-            src for cid, src in load_notebook_cells() if "04-deps" in str(cid)
-        )
-        sys.version_info = SimpleNamespace(major=3, minor=13, micro=0)
-        _platform.libc_ver = lambda: ("glibc", "2.35")
-        orig_llama = sys.modules.pop("llama_cpp", None)
-        deps_ns = dict(ns)
-        deps_ns["import_or_none"] = lambda name: (
-            None if name == "llama_cpp" else ns["import_or_none"](name)
-        )
-        raised = None
+    fn = ns.get("runtime_compatibility")
+    check("runtime_compatibility exists and is callable", callable(fn))
+    if callable(fn):
+        orig_version_info = sys.version_info
         try:
-            exec(compile(deps_cell, "<cell:04_deps_py313>", "exec"), deps_ns)
-        except Exception as exc:  # noqa: BLE001
-            raised = exc
+            sys.version_info = SimpleNamespace(major=3, minor=13, micro=0)
+            py313 = fn()
+            check("Python 3.13 is supported by standalone llama-server",
+                  py313["python"] == "3.13"
+                  and py313["python_supported"] is True
+                  and py313["compatible"] is True,
+                  py313)
         finally:
-            if orig_llama is not None:
-                sys.modules["llama_cpp"] = orig_llama
-        check("unsupported Python 3.13 environment fails clearly in 04_deps",
-              isinstance(raised, RuntimeError)
-              and "Python 3.9-3.12" in str(raised)
-              and "glibc 2.35+" in str(raised),
-              repr(raised))
+            sys.version_info = orig_version_info
+
+    # Verify verify_llama_binary rejects CPU-only output even if --version succeeds
+    verify_fn = ns.get("verify_llama_binary")
+    check("verify_llama_binary exists", callable(verify_fn))
+    if callable(verify_fn):
+        mocks.FakeLlama.simulate_cpu_only = True
+        try:
+            cpu_report = verify_fn(engine.get("binary_path"))
+            check("CPU-only binary is rejected by verify_llama_binary",
+                  cpu_report["ok"] is False and cpu_report["cuda_capable"] is False,
+                  cpu_report)
+        finally:
+            mocks.FakeLlama.simulate_cpu_only = False
+
+    # Verify inference adapter: localhost bind, tokenize, generate, unload
+    spec = ns["MODEL_SPECS"]["qwen3_14b_abliterated_q4km"]
+    handle = ns["load_model"](spec)
+    try:
+        check("llama-server binds localhost only",
+              str(handle.base_url).startswith("http://127.0.0.1:"),
+              handle.base_url)
+        check("llama-server handle exposes n_ctx and token_count",
+              handle.n_ctx() == 4096 and handle.token_count("hello world") >= 2,
+              (handle.n_ctx(), handle.token_count("hello world")))
+        gen = ns["generate"](handle, {"id": "adapter_test", "prompt": "Say PONG", "max_tokens": 16})
+        check("inference adapter captures response and throughput",
+              bool(gen["response"]) and gen["latency_s"] is not None
+              and gen["decode_tokens_per_s"] is not None,
+              gen)
     finally:
-        sys.version_info = orig_version_info
-        _platform.libc_ver = orig_libc_ver
+        ns["unload_model"](handle)
+    check("unload_model terminates llama-server process",
+          handle.process is None and handle.base_url is None)
 
 
 def main():
-    originals, real_run = install_mocks()
+    originals, real_hooks = install_mocks()
     temp, _config = make_temp_project()
     cwd = os.getcwd()
     os.chdir(temp)
@@ -830,7 +826,7 @@ def main():
                      cell_failures):
             return finish()
         scenario_core(namespace)
-        scenario_wheel_compatibility(namespace)
+        scenario_standalone_engine_and_py313(namespace)
         scenario_app_state(namespace)
         scenario_data_retrieval(namespace)
         scenario_gpu_verification(namespace)
@@ -849,7 +845,7 @@ def main():
               and not (ROOT / "models").exists())
     finally:
         os.chdir(cwd)
-        restore_mocks(originals, real_run)
+        restore_mocks(originals, real_hooks)
         shutil.rmtree(temp, ignore_errors=True)
         exit_code = finish()
     return exit_code

@@ -99,17 +99,18 @@ def run_smoke_test(*, verbose=True):
 
     # 2. Dependencies -------------------------------------------------------
     engine_version = (ENGINE or {}).get("version")
-    _smoke_check(results, "inference engine importable",
-                 engine_version is not None, "llama-cpp-python {}".format(engine_version))
+    binary_path = (ENGINE or {}).get("binary_path")
+    _smoke_check(results, "inference engine binary available",
+                 bool(binary_path) and engine_version is not None,
+                 "llama-server {} ({})".format(engine_version, binary_path))
     _smoke_check(results, "engine built with GPU support",
                  bool((ENGINE or {}).get("cuda_offload")),
-                 "llama_supports_gpu_offload={}".format(
-                     (ENGINE or {}).get("cuda_offload")))
-    wheel_info = (ENGINE or {}).get("wheel_compatibility") or {}
-    _smoke_check(results, "wheel/interpreter compatibility",
-                 bool(wheel_info.get("compatible", False)),
-                 "python {} glibc {}".format(wheel_info.get("python"),
-                                             wheel_info.get("glibc")),
+                 "cuda_offload={}".format((ENGINE or {}).get("cuda_offload")))
+    runtime_info = (ENGINE or {}).get("runtime_compatibility") or {}
+    _smoke_check(results, "runtime compatibility (Python 3.10-3.13+)",
+                 bool(runtime_info.get("compatible", False)),
+                 "python {} arch {}".format(runtime_info.get("python"),
+                                            runtime_info.get("machine")),
                  blocking=False)
     cuda_evidence = (ENGINE or {}).get("cuda_evidence") or {}
     _smoke_check(results, "CUDA listed by backend",

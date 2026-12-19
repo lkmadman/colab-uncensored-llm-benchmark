@@ -11,16 +11,17 @@
   },
   "engine": {
     "backend": "llama.cpp",
-    "pin_version": "0.3.37",
-    "wheel_index_cuda": {
-      "12.4": "https://abetlen.github.io/llama-cpp-python/whl/cu124",
-      "12.2": "https://abetlen.github.io/llama-cpp-python/whl/cu122",
-      "12.1": "https://abetlen.github.io/llama-cpp-python/whl/cu121"
-    },
-    "wheel_index_cpu": "https://abetlen.github.io/llama-cpp-python/whl/cpu",
-    "allow_source_build_if_wheel_missing": false,
-    "source_build_cmake_args": "-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CUDA_F16=1",
-    "source_build_timeout_seconds": 3000,
+    "mode": "llama-server",
+    "repo": "ggml-org/llama.cpp",
+    "pin_version": "latest",
+    "binary_name": "llama-server",
+    "install_dir": ".llama_cpp_bin",
+    "host": "127.0.0.1",
+    "port": 0,
+    "startup_timeout_seconds": 180,
+    "allow_source_build_fallback": true,
+    "source_build_cmake_args": "-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON",
+    "source_build_timeout_seconds": 1800,
     "skip_install_if_cuda_capable": true
   },
   "models": [
