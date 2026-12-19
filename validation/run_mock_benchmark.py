@@ -740,6 +740,83 @@ def finish():
     return 0 if not failed else 1
 
 
+def scenario_wheel_compatibility(ns):
+    """Verify wheel_compatibility exists, checks Python/glibc, and fails clearly."""
+    import platform as _platform
+    from types import SimpleNamespace
+
+    fn = ns.get("wheel_compatibility")
+    check("wheel_compatibility exists", fn is not None)
+    check("wheel_compatibility is callable", callable(fn))
+    if not callable(fn):
+        return
+
+    report = fn()
+    expected_keys = {
+        "python", "python_supported", "glibc",
+        "glibc_supports_manylinux_2_35", "wheel_tag_expected", "compatible",
+    }
+    check("wheel_compatibility returns expected structure",
+          isinstance(report, dict) and expected_keys.issubset(report.keys()),
+          report)
+
+    orig_version_info = sys.version_info
+    orig_libc_ver = _platform.libc_ver
+    try:
+        sys.version_info = SimpleNamespace(major=3, minor=13, micro=0)
+        _platform.libc_ver = lambda: ("glibc", "2.35")
+        py313 = fn()
+        check("Python 3.13 is marked unsupported by wheel_compatibility",
+              py313["python"] == "3.13"
+              and py313["python_supported"] is False
+              and py313["compatible"] is False,
+              py313)
+
+        sys.version_info = SimpleNamespace(major=3, minor=11, micro=0)
+        _platform.libc_ver = lambda: ("glibc", "2.35")
+        py311 = fn()
+        check("Python 3.11 + glibc 2.35 is marked compatible",
+              py311["python"] == "3.11"
+              and py311["python_supported"] is True
+              and py311["compatible"] is True,
+              py311)
+
+        _platform.libc_ver = lambda: ("glibc", "2.31")
+        old_glibc = fn()
+        check("older glibc (<2.35) is marked incompatible",
+              old_glibc["glibc_supports_manylinux_2_35"] is False
+              and old_glibc["compatible"] is False,
+              old_glibc)
+
+        # Exercise the 04_deps install branch when llama_cpp is missing on Python 3.13
+        deps_cell = next(
+            src for cid, src in load_notebook_cells() if "04-deps" in str(cid)
+        )
+        sys.version_info = SimpleNamespace(major=3, minor=13, micro=0)
+        _platform.libc_ver = lambda: ("glibc", "2.35")
+        orig_llama = sys.modules.pop("llama_cpp", None)
+        deps_ns = dict(ns)
+        deps_ns["import_or_none"] = lambda name: (
+            None if name == "llama_cpp" else ns["import_or_none"](name)
+        )
+        raised = None
+        try:
+            exec(compile(deps_cell, "<cell:04_deps_py313>", "exec"), deps_ns)
+        except Exception as exc:  # noqa: BLE001
+            raised = exc
+        finally:
+            if orig_llama is not None:
+                sys.modules["llama_cpp"] = orig_llama
+        check("unsupported Python 3.13 environment fails clearly in 04_deps",
+              isinstance(raised, RuntimeError)
+              and "Python 3.9-3.12" in str(raised)
+              and "glibc 2.35+" in str(raised),
+              repr(raised))
+    finally:
+        sys.version_info = orig_version_info
+        _platform.libc_ver = orig_libc_ver
+
+
 def main():
     originals, real_run = install_mocks()
     temp, _config = make_temp_project()
@@ -753,6 +830,7 @@ def main():
                      cell_failures):
             return finish()
         scenario_core(namespace)
+        scenario_wheel_compatibility(namespace)
         scenario_app_state(namespace)
         scenario_data_retrieval(namespace)
         scenario_gpu_verification(namespace)

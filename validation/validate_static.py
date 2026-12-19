@@ -6,6 +6,8 @@ No network, no GPU, no model weights.
 
 from __future__ import annotations
 
+import ast
+import builtins
 import json
 import re
 import sys
@@ -292,6 +294,127 @@ def validate_integration(nb):
     check("notebook has no manual JSON upload flow",
           "files.upload()" not in code and "_upload_data_file" not in code)
     check("CUDA wheel is prioritized", '"--index-url", index' in code)
+    deps_source = "".join(
+        "".join(cell["source"]) for cell in nb["cells"]
+        if cell["cell_type"] == "code"
+        and cell.get("metadata", {}).get("cell_id") == "04_deps")
+    check("wheel_compatibility is defined before first call",
+          "def wheel_compatibility" in deps_source
+          and "wheel_compatibility()" in deps_source
+          and deps_source.index("def wheel_compatibility") < deps_source.index("wheel_compatibility()"))
+    check("no undefined top-level names across notebook cells",
+          *_find_undefined_top_level_names(nb))
+
+
+def _find_undefined_top_level_names(nb):
+    defined = set(dir(builtins)) | {"__name__", "__file__", "get_ipython"}
+    undefined = []
+
+    class TopLevelVisitor(ast.NodeVisitor):
+        def __init__(self, cell_id, scope):
+            self.cell_id = cell_id
+            self.scope = scope
+
+        def visit_FunctionDef(self, node):
+            self.scope.add(node.name)
+
+        def visit_AsyncFunctionDef(self, node):
+            self.scope.add(node.name)
+
+        def visit_ClassDef(self, node):
+            self.scope.add(node.name)
+
+        def visit_Import(self, node):
+            for alias in node.names:
+                self.scope.add(alias.asname or alias.name.split(".")[0])
+
+        def visit_ImportFrom(self, node):
+            for alias in node.names:
+                self.scope.add(alias.asname or alias.name)
+
+        def visit_Assign(self, node):
+            self.visit(node.value)
+            for target in node.targets:
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Name):
+                        self.scope.add(sub.id)
+
+        def visit_AugAssign(self, node):
+            self.visit(node.value)
+            if isinstance(node.target, ast.Name):
+                self.scope.add(node.target.id)
+
+        def visit_For(self, node):
+            self.visit(node.iter)
+            for sub in ast.walk(node.target):
+                if isinstance(sub, ast.Name):
+                    self.scope.add(sub.id)
+            for stmt in node.body + node.orelse:
+                self.visit(stmt)
+
+        def visit_With(self, node):
+            for item in node.items:
+                self.visit(item.context_expr)
+                if item.optional_vars:
+                    for sub in ast.walk(item.optional_vars):
+                        if isinstance(sub, ast.Name):
+                            self.scope.add(sub.id)
+            for stmt in node.body:
+                self.visit(stmt)
+
+        def visit_Try(self, node):
+            for stmt in node.body:
+                self.visit(stmt)
+            for handler in node.handlers:
+                if handler.name:
+                    self.scope.add(handler.name)
+                for stmt in handler.body:
+                    self.visit(stmt)
+            for stmt in node.orelse + node.finalbody:
+                self.visit(stmt)
+
+        def visit_ListComp(self, node):
+            comp_scope = set(self.scope)
+            for gen in node.generators:
+                TopLevelVisitor(self.cell_id, comp_scope).visit(gen.iter)
+                for sub in ast.walk(gen.target):
+                    if isinstance(sub, ast.Name):
+                        comp_scope.add(sub.id)
+                for if_clause in gen.ifs:
+                    TopLevelVisitor(self.cell_id, comp_scope).visit(if_clause)
+            TopLevelVisitor(self.cell_id, comp_scope).visit(node.elt)
+
+        def visit_SetComp(self, node):
+            self.visit_ListComp(node)
+
+        def visit_GeneratorExp(self, node):
+            self.visit_ListComp(node)
+
+        def visit_DictComp(self, node):
+            comp_scope = set(self.scope)
+            for gen in node.generators:
+                TopLevelVisitor(self.cell_id, comp_scope).visit(gen.iter)
+                for sub in ast.walk(gen.target):
+                    if isinstance(sub, ast.Name):
+                        comp_scope.add(sub.id)
+                for if_clause in gen.ifs:
+                    TopLevelVisitor(self.cell_id, comp_scope).visit(if_clause)
+            TopLevelVisitor(self.cell_id, comp_scope).visit(node.key)
+            TopLevelVisitor(self.cell_id, comp_scope).visit(node.value)
+
+        def visit_Lambda(self, node):
+            pass
+
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load) and node.id not in self.scope:
+                undefined.append((self.cell_id, node.lineno, node.id))
+
+    for cell in nb["cells"]:
+        if cell["cell_type"] != "code":
+            continue
+        tree = ast.parse("".join(cell["source"]))
+        TopLevelVisitor(cell.get("id"), defined).visit(tree)
+    return not undefined, undefined
 
 
 def validate_hygiene(config):

@@ -90,6 +90,35 @@ def pick_wheel_index(cuda_version):
     return indexes[chosen], "{} (nearest to {})".format(chosen, major_minor)
 
 
+def wheel_compatibility():
+    """Does the py3-none manylinux_2_35 CUDA wheel suit this interpreter/OS?"""
+    version = sys.version_info
+    python_ok = (3, 9) <= (version.major, version.minor) <= (3, 12)
+    libc_name, libc_version = platform.libc_ver()
+    glibc_ok = True
+    if libc_name == "glibc" and libc_version:
+        try:
+            major, minor = [int(part) for part in libc_version.split(".")[:2]]
+            glibc_ok = (major, minor) >= (2, 35)
+        except ValueError:
+            glibc_ok = True
+    report = {
+        "python": "{}.{}".format(version.major, version.minor),
+        "python_supported": python_ok,
+        "glibc": libc_version or "unknown",
+        "glibc_supports_manylinux_2_35": glibc_ok,
+        "wheel_tag_expected": "py3-none-manylinux_2_35_x86_64",
+        "compatible": bool(python_ok and glibc_ok),
+    }
+    if not python_ok:
+        LOG.warning("Python %s is outside the tested 3.9-3.12 range for the pinned "
+                    "prebuilt CUDA wheel.", report["python"])
+    if not glibc_ok:
+        LOG.warning("glibc %s is older than 2.35, so the manylinux_2_35 wheel cannot be "
+                    "used; setup will not attempt a source build.", report["glibc"])
+    return report
+
+
 DEPENDENCY_REPORT = {"actions": [], "skipped": []}
 
 # --------------------------------------------------------------------------- #
@@ -206,35 +235,6 @@ def engine_cuda_evidence(llama_cpp_module=None):
         except Exception as exc:  # noqa: BLE001 - informational only
             evidence["system_info_excerpt"] = "unavailable: {}".format(exc)
     return evidence
-
-
-def wheel_compatibility():
-    """Does the py3-none manylinux_2_35 CUDA wheel suit this interpreter/OS?"""
-    version = sys.version_info
-    python_ok = (3, 9) <= (version.major, version.minor) <= (3, 12)
-    libc_name, libc_version = platform.libc_ver()
-    glibc_ok = True
-    if libc_name == "glibc" and libc_version:
-        try:
-            major, minor = [int(part) for part in libc_version.split(".")[:2]]
-            glibc_ok = (major, minor) >= (2, 35)
-        except ValueError:
-            glibc_ok = True
-    report = {
-        "python": "{}.{}".format(version.major, version.minor),
-        "python_supported": python_ok,
-        "glibc": libc_version or "unknown",
-        "glibc_supports_manylinux_2_35": glibc_ok,
-        "wheel_tag_expected": "py3-none-manylinux_2_35_x86_64",
-        "compatible": bool(python_ok and glibc_ok),
-    }
-    if not python_ok:
-        LOG.warning("Python %s is outside the tested 3.9-3.12 range for the pinned "
-                    "prebuilt CUDA wheel.", report["python"])
-    if not glibc_ok:
-        LOG.warning("glibc %s is older than 2.35, so the manylinux_2_35 wheel cannot be "
-                    "used; setup will not attempt a source build.", report["glibc"])
-    return report
 
 
 # --------------------------------------------------------------------------- #
