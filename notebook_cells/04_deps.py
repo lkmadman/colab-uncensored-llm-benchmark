@@ -1,9 +1,8 @@
 # =============================================================================
 # CELL 04 - Runtime dependencies (idempotent, wheel-first)
 # -----------------------------------------------------------------------------
-# Reuses a working install: this cell only acts when something is genuinely
-# missing or not CUDA-capable. Prebuilt CUDA wheels are preferred; a source
-# build is a last resort because it costs 15-25 minutes of GPU runtime.
+# Reuses a working install and installs only a prebuilt CUDA wheel otherwise.
+# Source compilation and CPU-only fallback are intentionally disabled.
 # =============================================================================
 
 import importlib
@@ -98,6 +97,7 @@ DEPENDENCY_REPORT = {"actions": [], "skipped": []}
 # --------------------------------------------------------------------------- #
 _LIGHT_REQUIREMENTS = [
     ("huggingface_hub", "huggingface_hub>=0.25,<2"),
+    ("ipywidgets", "ipywidgets>=8,<9"),
 ]
 
 if GPU is None:
@@ -107,8 +107,12 @@ else:
     missing = [spec for module, spec in _LIGHT_REQUIREMENTS if import_or_none(module) is None]
     if missing:
         ok, detail = pip_install(missing + ["--quiet"], timeout=900)
+        if not ok:
+            raise RuntimeError(
+                "Could not install required notebook dependencies ({}). Details: {}"
+                .format(", ".join(missing), detail))
         DEPENDENCY_REPORT["actions"].append(
-            "installed {}".format(", ".join(missing)) if ok else "light deps failed: {}".format(detail))
+            "installed {}".format(", ".join(missing)))
     else:
         DEPENDENCY_REPORT["skipped"].append("light deps already present")
 
@@ -125,10 +129,18 @@ else:
         index, label = pick_wheel_index(cuda_version)
         installed_ok = False
 
+        compatibility = wheel_compatibility()
+        if not compatibility["compatible"]:
+            raise RuntimeError(
+                "The prebuilt CUDA wheel requires a supported Python/glibc runtime "
+                "(Python 3.9-3.12 and glibc 2.35+). Start a standard Colab T4 runtime.")
+
         if index:
             ok, detail = pip_install(
-                ["llama-cpp-python=={}".format(pin), "--extra-index-url", index,
-                 "--prefer-binary", "--quiet"],
+                ["llama-cpp-python=={}".format(pin), "--index-url", index,
+                 "--extra-index-url", "https://pypi.org/simple",
+                 "--only-binary=:all:", "--no-cache-dir", "--force-reinstall",
+                 "--quiet"],
                 timeout=1800,
             )
             importlib.invalidate_caches()
@@ -141,42 +153,11 @@ else:
                             engine_is_cuda_capable()[1])
 
         if not installed_ok:
-            ok, detail = pip_install(
-                ["llama-cpp-python=={}".format(pin), "--prefer-binary", "--quiet"],
-                timeout=1800)
-            importlib.invalidate_caches()
-            if ok and engine_is_cuda_capable()[0]:
-                installed_ok = True
-                DEPENDENCY_REPORT["actions"].append(
-                    "installed llama-cpp-python=={} from PyPI".format(pin))
-
-        if not installed_ok:
-            if not cfg_get("engine.allow_source_build_if_wheel_missing", True):
-                raise RuntimeError(
-                    "No CUDA-capable llama-cpp-python build available. See the log for "
-                    "the pip output, then re-run this cell.")
-            LOG.warning("No usable wheel. Source build with CUDA for sm_75 - this takes "
-                        "15-25 minutes and is the only path that burns GPU runtime.")
-            build_env = dict(os.environ)
-            build_env["CMAKE_ARGS"] = str(cfg_get("engine.source_build_cmake_args",
-                                                  "-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=75"))
-            build_env["FORCE_CMAKE"] = "1"
-            argv = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--force-reinstall",
-                    "--no-binary", "llama-cpp-python", "llama-cpp-python=={}".format(pin)]
-            LOG.info("building: CMAKE_ARGS=%r", build_env["CMAKE_ARGS"])
-            try:
-                done = subprocess.run(
-                    argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                    env=build_env, check=False,
-                    timeout=int(cfg_get("engine.source_build_timeout_seconds", 3000)))
-                tail = "\n".join(done.stdout.strip().splitlines()[-12:])
-                LOG.info("build exit=%s\n%s", done.returncode, tail)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("Source build exceeded the configured timeout.")
-            importlib.invalidate_caches()
-            if not engine_is_cuda_capable()[0]:
-                raise RuntimeError("Source build finished but CUDA offload is still unavailable.")
-            DEPENDENCY_REPORT["actions"].append("built llama-cpp-python from source with CUDA")
+            raise RuntimeError(
+                "Could not install a prebuilt CUDA-enabled llama-cpp-python wheel from "
+                "{}. No source build or CPU-only fallback was attempted. Check the "
+                "runtime CUDA version and use a supported Colab GPU runtime. Details: {}"
+                .format(index, detail if index else "no compatible wheel index"))
 
 # --------------------------------------------------------------------------- #
 # 4. CUDA evidence: an import is not proof that the GPU is being used
@@ -248,11 +229,11 @@ def wheel_compatibility():
         "compatible": bool(python_ok and glibc_ok),
     }
     if not python_ok:
-        LOG.warning("Python %s is outside the tested 3.9-3.12 range for the pinned wheel; "
-                    "the source build path may be required.", report["python"])
+        LOG.warning("Python %s is outside the tested 3.9-3.12 range for the pinned "
+                    "prebuilt CUDA wheel.", report["python"])
     if not glibc_ok:
         LOG.warning("glibc %s is older than 2.35, so the manylinux_2_35 wheel cannot be "
-                    "used; a source build may be required.", report["glibc"])
+                    "used; setup will not attempt a source build.", report["glibc"])
     return report
 
 

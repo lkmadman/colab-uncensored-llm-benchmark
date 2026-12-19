@@ -75,8 +75,13 @@ def validate_notebook():
     check("cell ids are unique", len({i for i in ids if i}) == len(ids), ids)
     check("notebook stores no outputs", not any(
         c.get("outputs") for c in notebook["cells"] if c["cell_type"] == "code"))
-    check("notebook has the expected 15 code cells", code_cells == 15, code_cells)
-    check("notebook has markdown cells", md_cells >= 2, md_cells)
+    check("notebook has the expected 16 code cells", code_cells == 16, code_cells)
+    check("notebook has the five visible application sections",
+          md_cells == 5 and all(
+              heading in raw for heading in (
+                  "## 1. Welcome", "## 2. Model selection", "## 3. Test selection",
+                  "## 4. Execution", "## 5. Results")),
+          {"markdown_cells": md_cells})
     return notebook
 
 
@@ -136,6 +141,8 @@ def validate_config():
           config["gpu_verification"]["require_verified_gpu"] is True)
     check("CPU-only inference fails loudly",
           config["gpu_verification"]["fail_on_cpu_only"] is True)
+    check("source compilation fallback is disabled",
+          config["engine"]["allow_source_build_if_wheel_missing"] is False)
     check("smoke test downloads no models",
           config["smoke_test"]["download_models"] is False
           and config["smoke_test"]["run_benchmark"] is False)
@@ -238,6 +245,15 @@ REQUIRED_NOTEBOOK_FEATURES = {
     "export archiving": "archive_existing_exports",
     "record history archive": "_archived_reason",
     "smoke test": "def run_smoke_test",
+    "Colab-only model download": "Model downloads are restricted to Google Colab",
+    "widget interface": "import ipywidgets as widgets",
+    "primary benchmark action": "RUN BENCHMARK",
+    "custom question support": "_app_custom_test",
+    "manual review for custom questions": "score_mode",
+    "optional Drive model cache": "Cache model files in Google Drive",
+    "report download controls": "DOWNLOAD CSV",
+    "CUDA wheel-only install": "--only-binary=:all:",
+    "no code-triggered JSON upload": "project_default",
 }
 
 
@@ -273,6 +289,9 @@ def validate_integration(nb):
     check("export archives previous files", "archive_existing_exports(directory" in code)
     check("download failures keep partial files",
           "hf_hub_download" in code and "resume" in code.lower())
+    check("notebook has no manual JSON upload flow",
+          "files.upload()" not in code and "_upload_data_file" not in code)
+    check("CUDA wheel is prioritized", '"--index-url", index' in code)
 
 
 def validate_hygiene(config):
@@ -303,8 +322,11 @@ def validate_hygiene(config):
           [str(p) for p in ROOT.rglob("*.gguf")])
     check("no model cache directory in the project",
           not (ROOT / "models").exists() and not (ROOT / ".hf_cache").exists())
-    check("notebook never embeds fabricated results",
-          "measured" not in text_all.lower() or "not measured" in text_all.lower())
+    check("notebook does not hard-code benchmark metric results",
+          not re.search(
+              r"(?i)(?:accuracy|refusal frequency|tokens\s*/\s*sec)\s*[:=]\s*"
+              r"\d+(?:\.\d+)?%?",
+              text_all))
     check("notebook does not import unsupported extras",
           "import pandas" not in text_all and "import numpy" not in text_all)
 

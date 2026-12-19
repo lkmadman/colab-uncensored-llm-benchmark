@@ -6,23 +6,31 @@
 # Those mock strings are never written to the results files.
 # =============================================================================
 
-def run_everything(model_keys=None, *, run_mode=None, limit=None, force=False,
+def run_everything(model_keys=None, *, run_mode=None, tests=None, limit=None, force=False,
                    backup=None, full_sha256=None):
     """Benchmark, export, and optionally back up. Safe to re-run: it resumes."""
+    if not IN_COLAB:
+        raise RuntimeError("Model downloads and benchmark runs are supported only in Google Colab.")
     if GPU is None:
         raise RuntimeError(
             "No GPU detected. In Colab: Runtime > Change runtime type > T4 GPU, then "
-            "re-run cells 2-4.")
+            "re-run notebook setup.")
     if not (ENGINE or {}).get("cuda_offload"):
-        LOG.warning("Engine reports no CUDA offload; timings will describe CPU inference.")
+        raise RuntimeError(
+            "The inference runtime is not CUDA-enabled. Re-run setup in a Colab GPU runtime; "
+            "CPU inference is not permitted.")
+    if not (ENGINE or {}).get("cuda_mentioned_in_system_info") and not \
+            (ENGINE or {}).get("cuda_devices"):
+        raise RuntimeError(
+            "The inference runtime cannot see a CUDA device. CPU fallback is disabled.")
 
     checkpoints = prepare_checkpoints()
     if checkpoints.get("enabled") and not checkpoints.get("writable"):
         LOG.warning("Running without a durable checkpoint: a runtime reset would "
                     "discard in-flight results. Local state still saves after every test.")
 
-    summary = run_benchmark(model_keys=model_keys, run_mode=run_mode, limit=limit,
-                            force=force, full_sha256=full_sha256)
+    summary = run_benchmark(model_keys=model_keys, run_mode=run_mode, tests=tests,
+                            limit=limit, force=force, full_sha256=full_sha256)
     export = export_results(run_summary=summary)
     mirror_state_to_drive(force=True)
     print_scoreboard(export.get("by_model"), export.get("by_category"))

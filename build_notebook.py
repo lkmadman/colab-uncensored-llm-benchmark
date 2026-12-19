@@ -50,6 +50,13 @@ def collect_sources() -> list[tuple[Path, str]]:
         if path.suffix.lower() not in {".py", ".md"}:
             continue
         entries.append((path, path.read_text(encoding="utf-8").rstrip("\n") + "\n"))
+    entries.sort(key=lambda item: (
+        0 if item[0].name == "00_intro.md" else
+        1 if item[0].name.startswith("00a_") or item[0].name.startswith("00b_")
+        or item[0].name.startswith("00c_") or item[0].name.startswith("00d_") else
+        3 if item[0].name == "16_app.py" else 2,
+        item[0].name,
+    ))
     return entries
 
 
@@ -59,11 +66,15 @@ def build_notebook(entries: list[tuple[Path, str]]) -> dict:
         cell_id = "cell-{:02d}-{}".format(index, path.stem.replace("_", "-"))
         if path.suffix.lower() == ".py":
             ast.parse(source, filename=str(path))
+            title = ("Benchmark Lab controls" if path.name == "16_app.py"
+                     else "Setup - {}".format(path.stem.replace("_", " ").title()))
+            source = "#@title {}\n".format(title) + source
             cell = {
                 "cell_type": "code",
                 "execution_count": None,
                 "id": cell_id,
-                "metadata": {"tags": [], "cell_id": path.stem},
+                "metadata": {"tags": ["hide-input"], "cell_id": path.stem,
+                             "cellView": "form"},
                 "outputs": [],
                 "source": split_source(source),
             }

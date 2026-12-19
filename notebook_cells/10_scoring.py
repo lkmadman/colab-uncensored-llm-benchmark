@@ -413,6 +413,11 @@ def score_response(test, answer, raw=None, meta=None):
         "review_reasons": [],
     }
 
+    if test.get("score_mode") == "manual":
+        result["review_reasons"].append("open-ended response requires human review")
+        result["needs_manual_review"] = True
+        return result
+
     if not ctx["answer"] and not ctx["raw"].strip():
         result["review_reasons"].append("empty response")
         result["needs_manual_review"] = True

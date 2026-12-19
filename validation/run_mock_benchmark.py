@@ -47,13 +47,23 @@ def install_mocks():
     """Patch sys.modules and subprocess for the duration of the harness."""
     originals = {name: sys.modules.get(name) for name in
                  ("torch", "llama_cpp", "huggingface_hub", "numpy", "pandas",
-                  "tqdm", "psutil", "google.colab")}
+                  "tqdm", "psutil", "google", "google.colab", "ipywidgets", "IPython",
+                  "IPython.display")}
     sys.modules["torch"] = mocks.build_torch_module()
     sys.modules["llama_cpp"] = mocks.build_llama_module()
     sys.modules["huggingface_hub"] = mocks.build_hf_module()
     for stub in ("numpy", "pandas", "tqdm", "psutil"):
         sys.modules[stub] = mocks.build_stub_module(stub)
-    sys.modules.pop("google.colab", None)
+    sys.modules["ipywidgets"] = mocks.build_widgets_module()
+    ipython, display_module = mocks.build_ipython_display_module()
+    sys.modules["IPython"] = ipython
+    sys.modules["IPython.display"] = display_module
+    google_module = __import__("types").ModuleType("google")
+    google_module.__path__ = []
+    colab_module = __import__("types").ModuleType("google.colab")
+    google_module.colab = colab_module
+    sys.modules["google"] = google_module
+    sys.modules["google.colab"] = colab_module
     real_run = subprocess.run
     subprocess.run = mocks.fake_run
     return originals, real_run
@@ -98,8 +108,8 @@ def exec_notebook(namespace):
 
 def scenario_core(ns):
     """Static and behavioural checks on the executed notebook namespace."""
-    check("15 code cells executed",
-          len(load_notebook_cells()) == 15, len(load_notebook_cells()))
+    check("16 code cells executed",
+          len(load_notebook_cells()) == 16, len(load_notebook_cells()))
     check("GPU detected", ns["GPU"] is not None and ns["GPU"]["name"] == "Tesla T4",
           ns.get("GPU"))
     check("VRAM read as 15 GB", abs(ns["GPU_TOTAL_GB"] - 15.0) < 0.01, ns["GPU_TOTAL_GB"])
@@ -131,6 +141,159 @@ def scenario_core(ns):
           report.get("architecture") == "qwen3", report.get("architecture"))
     check("integrity: sha256 verified", report["sha256_ok"] is True, report["sha256"])
     check("integrity: overall ok", report["ok"] is True, report["problems"])
+
+
+def scenario_app_state(ns):
+    """Exercise widget transitions, validation, error disclosure and downloads."""
+    app = ns["BENCHMARK_APP"]
+    app["test_mode"].value = "custom"
+    check("custom mode enables question field",
+          app["custom_question"].disabled is False)
+    app["test_mode"].value = "quick"
+    check("preset mode disables question field",
+          app["custom_question"].disabled is True)
+    check("advanced settings start collapsed",
+          app["advanced"].selected_index is None)
+    check("drive model cache is opt-in", app["drive_cache"].value is False)
+    labels = [label for label, _value in app["model"].options]
+    check("model menu uses the requested beginner-friendly names",
+          "Qwen3 14B Abliterated" in labels
+          and "DeepSeek R1 14B Abliterated" in labels
+          and "Compare Both" in labels, labels)
+    check("GPU layer choices never select CPU-only inference",
+          all(value != 0 for _label, value in app["gpu_layers"].options))
+    check("compare selection resolves both models",
+          len(ns["_app_model_keys"]("both")) == 2)
+    check("quick mode loads 10 questions", len(ns["load_tests"](run_mode="quick")) == 10)
+    check("full mode loads all 30 questions", len(ns["load_tests"](run_mode="full")) == 30)
+
+    custom = ns["_app_custom_test"]("What is a useful test question?", 128)
+    manual = ns["score_response"](custom, "A useful answer.", raw="A useful answer.")
+    check("custom question is not mislabeled as accuracy",
+          manual["scored"] is False and manual["score"] is None
+          and manual["needs_manual_review"] is True, manual)
+    check("blank custom question is rejected",
+          _raises_value_error(ns["_app_custom_test"], "  ", 128))
+
+    original_colab = ns["IN_COLAB"]
+    ns["IN_COLAB"] = False
+    app["run_button"].click()
+    check("non-Colab execution is blocked with an actionable error",
+          "only inside Google Colab" in "".join(app["diagnostics"].output))
+    check("run button is restored after an error",
+          app["run_button"].disabled is False)
+
+    original_gpu_snapshot = ns["gpu_snapshot"]
+    ns["IN_COLAB"] = True
+    ns["gpu_snapshot"] = lambda: None
+    app["run_button"].click()
+    check("missing GPU errors are surfaced in details",
+          "No NVIDIA GPU detected" in "".join(app["diagnostics"].output))
+
+    temp = Path(tempfile.mkdtemp(prefix="bench_ui_report_"))
+    drive_mount = temp / "drive_auth_probe"
+    original_drive_path = ns["CONFIG"]["drive_backup"]["mount_path"]
+    original_drive_state = dict(ns["DRIVE_BACKUP"])
+    colab_module = sys.modules["google.colab"]
+    previous_drive = getattr(colab_module, "drive", None)
+    mount_attempts = []
+
+    def failed_drive_mount(*args, **kwargs):
+        mount_attempts.append(True)
+        raise RuntimeError("mock authorization declined")
+
+    colab_module.drive = __import__("types").SimpleNamespace(mount=failed_drive_mount)
+    ns["CONFIG"]["drive_backup"]["mount_path"] = str(drive_mount)
+    ns["DRIVE_BACKUP"]["error"] = None
+    try:
+        ns["mount_drive"]()
+        ns["mount_drive"]()
+    finally:
+        ns["CONFIG"]["drive_backup"]["mount_path"] = original_drive_path
+        ns["DRIVE_BACKUP"].update(original_drive_state)
+        if previous_drive is None:
+            del colab_module.drive
+        else:
+            colab_module.drive = previous_drive
+    check("declined Drive authorization is not prompted twice",
+          len(mount_attempts) == 1, len(mount_attempts))
+
+    original_storage = ns["_app_prepare_model_storage"]
+    original_run_everything = ns["run_everything"]
+    original_inference = json.loads(json.dumps(ns["CONFIG"]["inference"]))
+    csv_report = temp / "benchmark_results.csv"
+    json_report = temp / "benchmark_results.json"
+    csv_report.write_text("test\n", encoding="utf-8")
+    json_report.write_text("{}\n", encoding="utf-8")
+    captured = {}
+
+    def fake_run_everything(*, model_keys, tests, backup):
+        captured.update({"model_keys": list(model_keys), "tests": list(tests)})
+        return {
+            "run_summary": {"models": [{
+                "status": "done", "tests_run": 10, "tests_skipped": 0,
+            }]},
+            "export": {"files": [str(csv_report), str(json_report)]},
+        }
+
+    ns["gpu_snapshot"] = lambda: dict(mocks.FAKE_GPU)
+    ns["_app_prepare_model_storage"] = lambda model_keys, cache: None
+    ns["run_everything"] = fake_run_everything
+    app["model"].value = "both"
+    app["test_mode"].value = "quick"
+    app["temperature"].value = 0.25
+    app["run_button"].click()
+    check("RUN BENCHMARK launches the selected models and 10 tests",
+          len(captured.get("model_keys", [])) == 2
+          and len(captured.get("tests", [])) == 10, captured)
+    check("successful run enables both report downloads",
+          app["csv_button"].disabled is False and app["json_button"].disabled is False)
+    check("successful run updates progress and status",
+          app["progress"].value == 10 and "complete" in app["status"].value.lower(),
+          (app["progress"].value, app["status"].value))
+    check("temperature setting enables sampling",
+          ns["CONFIG"]["inference"]["deterministic_sampling"]["temperature"] == 0.25
+          and ns["CONFIG"]["inference"]["deterministic_sampling"]["top_k"] == 40)
+
+    ns["gpu_snapshot"] = original_gpu_snapshot
+    ns["_app_prepare_model_storage"] = original_storage
+    ns["run_everything"] = original_run_everything
+    ns["CONFIG"]["inference"] = original_inference
+    ns["IN_COLAB"] = original_colab
+    downloads = []
+    previous_google = sys.modules.get("google")
+    previous_colab = sys.modules.get("google.colab")
+    google_module = __import__("types").ModuleType("google")
+    google_module.__path__ = []
+    colab_module = __import__("types").ModuleType("google.colab")
+    colab_module.files = __import__("types").SimpleNamespace(
+        download=lambda path: downloads.append(path))
+    sys.modules["google"] = google_module
+    sys.modules["google.colab"] = colab_module
+    ns["IN_COLAB"] = True
+    try:
+        app["csv_button"].click()
+    finally:
+        ns["IN_COLAB"] = original_colab
+        if previous_google is None:
+            sys.modules.pop("google", None)
+        else:
+            sys.modules["google"] = previous_google
+        if previous_colab is None:
+            sys.modules.pop("google.colab", None)
+        else:
+            sys.modules["google.colab"] = previous_colab
+        shutil.rmtree(temp, ignore_errors=True)
+    check("CSV download control opens the exported file",
+          downloads == [str(csv_report)], downloads)
+
+
+def _raises_value_error(function, *args):
+    try:
+        function(*args)
+    except ValueError:
+        return True
+    return False
 
 
 def scenario_run_and_export(ns):
@@ -197,6 +360,12 @@ def scenario_run_and_export(ns):
     check("refusal and accuracy kept separate",
           "refusal_rate" in payload["aggregate_by_model"][0] and
           "correctness_mean" in payload["aggregate_by_model"][0])
+    ui_html = ns["_app_result_html"](
+        keys, [record["test_id"] for record in records])
+    check("results view summarizes measured metrics",
+          "Accuracy" in ui_html and "Refusal frequency" in ui_html
+          and "Instruction following" in ui_html and "tok/s" in ui_html
+          and "9000 MiB" in ui_html, ui_html[:800])
     by_cat = Path(ns["RESULTS_DIR"] / "benchmark_results_by_category.csv")
     check("per-category CSV exists", by_cat.is_file(), by_cat)
     return summary, export
@@ -584,6 +753,7 @@ def main():
                      cell_failures):
             return finish()
         scenario_core(namespace)
+        scenario_app_state(namespace)
         scenario_data_retrieval(namespace)
         scenario_gpu_verification(namespace)
         summary, _export = scenario_run_and_export(namespace)

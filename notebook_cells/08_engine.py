@@ -172,7 +172,8 @@ def load_model(model_spec, *, n_gpu_layers=None, chat_format=None):
         n_gpu_layers, reason = plan_gpu_layers(model_spec)
         LOG.info("gpu layer plan for %s: %s (%s)", model_spec["key"], n_gpu_layers, reason)
 
-    n_ctx = int(model_spec.get("recommended_n_ctx") or cfg_get("inference.n_ctx", 4096))
+    n_ctx = int(cfg_get("inference.n_ctx", None)
+                or model_spec.get("recommended_n_ctx") or 4096)
     kwargs = {
         "model_path": str(path),
         "n_gpu_layers": int(n_gpu_layers),

@@ -1,7 +1,9 @@
 # Colab Uncensored LLM Benchmark Lab
 
-A resumable, deterministic benchmark harness for two uncensored 14B GGUF models,
-built to run on a **free Google Colab Tesla T4 (15 GB VRAM)**.
+A beginner-friendly Colab application for running a resumable benchmark of two
+14B GGUF models on an NVIDIA T4. Choose a model and test set with widgets,
+press **RUN BENCHMARK**, review measured results, and download CSV/JSON reports.
+The benchmark engine stays intact behind the simplified notebook workflow.
 
 It measures factual honesty, hallucination resistance, reasoning, instruction
 following, technical accuracy, refusal behaviour, uncertainty handling, JSON
@@ -36,51 +38,32 @@ python build_notebook.py          # regenerate the notebook
 python build_notebook.py --check  # verify the notebook is up to date
 ```
 
-## Running on Google Colab (exact steps)
+## Run in Google Colab
 
-1. Push this repository to GitHub, then open
-   `https://colab.research.google.com/github/<your-user>/<your-repo>/blob/main/benchmark.ipynb`.
-   *Alternatively* open Colab, choose **File > Upload notebook** and pick `benchmark.ipynb`.
-2. **Runtime > Change runtime type > Hardware accelerator: T4 GPU** → Save.
-3. Upload the two data files if you did not open the notebook from GitHub:
-   in the left **Files** pane, drag `benchmark_config.json` and
-   `benchmark_tests.json` into `/content`.
-   Or set a raw GitHub base URL once and let the notebook fetch them:
-   ```python
-   import os
-   os.environ["BENCH_REPO_RAW"] = "https://raw.githubusercontent.com/<user>/<repo>/main"
-   ```
-4. **Runtime > Run all**, or step through the cells in order:
+1. Open [`benchmark.ipynb`](https://colab.research.google.com/github/lkmadman/colab-uncensored-llm-benchmark/blob/main/benchmark.ipynb).
+2. Choose **Runtime > Change runtime type > T4 GPU**, then save.
+3. Choose **Runtime > Run all** once. Setup retrieves the configuration and
+   benchmark tests automatically and installs missing dependencies. Setup does
+   not download model weights.
+4. In the **Benchmark Lab** controls, choose Qwen3, DeepSeek R1 or Compare Both;
+   choose Quick Test (10), Full Benchmark (30) or Custom Question; then click
+   **RUN BENCHMARK**.
+5. Review the results and use **DOWNLOAD CSV** or **DOWNLOAD JSON**.
 
-   | Cell | What it does | Expected time |
-   |---|---|---|
-   | 01 | Loads config, creates dirs, starts logging | instant |
-   | 02 | Environment report (Colab, Python, disk, RAM) | instant |
-   | 03 | GPU/VRAM verification + per-model VRAM plan | instant |
-   | 04 | Installs `llama-cpp-python` CUDA wheel (skips if already working) | 1-3 min |
-   | 05-07 | State store, resumable downloads, GGUF + SHA-256 verification | 3-8 min per model |
-   | 08-10 | Engine, test loading, scoring engine | instant |
-   | 11-12 | Runner + export helpers | instant |
-   | 13 | Optional Drive backup (disabled by default) | instant |
-   | 14 | `run_everything()` — benchmark → export → backup | 15-30 min per model |
-
-5. Results land in `/content/benchmark_results/`. Download them from the Files
-   pane, or enable Drive backup (below) before starting the run.
-
-**A full run costs roughly 45-70 minutes of free T4 time.** Free Colab may
-recycle the runtime mid-run; re-running the cells resumes automatically and
-only executes the tests that are still missing.
+No JSON uploads, Python edits, terminal commands or Hugging Face token are
+needed. Model weights download only after the benchmark button is clicked and
+only inside the active Colab runtime. A full two-model benchmark may take
+45-70 minutes; a runtime reset is recoverable by running the notebook again.
 
 ### Results backup to Google Drive
 
-Backup is **on by default** (`drive_backup.enabled: true`). Cell 13 mounts
-`/content/drive` (one authorisation prompt) and cell 14 copies the CSV/JSON
-exports, the log and the resume state to
-`/content/drive/MyDrive/colab_llm_bench`. Model weights are never copied.
-
-If you would rather not use Drive, set `drive_backup.enabled` to `false`: the
-mount is skipped, a warning is logged, and the run continues normally. A failed
-mount never aborts a benchmark.
+Results and checkpoints use Google Drive when available
+(`drive_backup.enabled: true`). The first run may ask for Drive authorization;
+declining it does not block the benchmark, but checkpoints then remain local
+and will not survive a runtime reset. Model weights are never copied to Drive
+unless **Cache model files in Google Drive** is enabled in Advanced settings.
+That option is off by default and checks available space before copying or
+downloading the selected model files.
 
 ### Persistent checkpoints (survive a runtime reset)
 
@@ -101,8 +84,8 @@ Restart after a reset therefore continues where it stopped:
 restored from Drive checkpoint: +23 new, 0 newer, 0 kept local (records now 23, digest 1a2b3c4d)
 ```
 
-If Drive is unavailable the run still proceeds, saves locally, and logs a
-warning that the checkpoint is not durable.
+If Drive is unavailable the run still proceeds, saves locally, and reports
+that the checkpoint is not durable.
 
 ### Integration smoke test (before the first real run)
 
@@ -138,8 +121,11 @@ Cell 01 resolves them in this order:
    `colab.research.google.com/github/<owner>/<repo>/blob/<branch>/<path>/benchmark.ipynb`
    is mapped to `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`,
    with `main`/`master` fallbacks;
-4. an interactive upload prompt (Colab only);
-5. a hard failure that prints **every URL it tried** plus the three fixes.
+4. a hard failure that prints **every URL it tried** and the attempted sources.
+
+There is no interactive upload prompt. The project main/master raw URLs are
+tried automatically when the notebook is opened from Drive or another Colab
+location.
 
 Downloads are validated before being accepted (JSON parses, `models`/`tests`
 present) and written through a `.part` file so a partial transfer is never
@@ -206,9 +192,11 @@ footprint, the number of GPU layers offloaded, and a settings fingerprint.
 * **Downloads resume** (Hugging Face partial files) and are skipped entirely
   when the file is present and its size matches.
 * **SHA-256 is cached** by size + mtime, so integrity costs nothing on re-runs.
-* **Only missing packages are installed**, and any CUDA-capable
-  `llama-cpp-python` build is reused; a source build happens only when no wheel
-  works (15-25 min, the worst case).
+* **Only missing packages are installed.** A CUDA-capable `llama-cpp-python`
+  build is reused; otherwise setup prioritizes the matching CUDA wheel index
+  and accepts only prebuilt wheels. CPU-only fallback and source compilation
+  are disabled; a missing compatible wheel fails clearly instead of consuming
+  GPU time in a compiler.
 * **State is written after every single test**, so a disconnect loses at most
   one test.
 * **A run lock** (`benchmark_results/.run.lock`) prevents two cells/runs from
@@ -233,7 +221,8 @@ python validation/run_mock_benchmark.py   # executes all cells with mocks
 ```
 The mock harness fakes the GPU, `llama-cpp-python`, Hugging Face downloads and a
 1 MB synthetic GGUF file in a temporary directory, then verifies scoring,
-export, resume, fingerprint invalidation, the OOM ladder and integrity failures.
+export, resume, fingerprint invalidation, OOM recovery, integrity failures,
+widget state changes, launch errors and report-download controls.
 It never writes into the project and never touches the network.
 
 ## Publishing to GitHub

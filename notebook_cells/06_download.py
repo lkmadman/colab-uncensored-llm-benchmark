@@ -64,6 +64,10 @@ def free_disk_gb(path):
 
 def download_model(model_spec, *, force=False, max_retries=None):
     """Ensure the GGUF file is on local disk. Returns a report dict."""
+    if not globals().get("IN_COLAB", False):
+        raise RuntimeError(
+            "Model downloads are restricted to Google Colab. Connect a Colab GPU "
+            "runtime before starting a benchmark.")
     target = model_path(model_spec)
     expected = int(model_spec.get("expected_size_bytes") or 0)
     max_retries = int(max_retries if max_retries is not None

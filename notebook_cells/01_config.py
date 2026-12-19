@@ -6,7 +6,7 @@
 #
 # Data files (benchmark_config.json, benchmark_tests.json) are resolved in this
 # order: local copy -> BENCH_REPO_RAW / GITHUB_RAW_BASE -> the Colab notebook URL
-# itself (opened from GitHub) -> interactive upload -> hard failure that lists
+# itself (opened from GitHub) -> project defaults -> hard failure that lists
 # every URL that was tried.
 # =============================================================================
 
@@ -22,6 +22,9 @@ REQUIRED_DATA_FILES = ("benchmark_config.json", "benchmark_tests.json")
 BRANCH_FALLBACKS = ["main", "master"]
 FETCH_TIMEOUT = 45
 RECOVERED_FILES = []
+DEFAULT_RAW_BASE = (
+    "https://raw.githubusercontent.com/lkmadman/colab-uncensored-llm-benchmark/main"
+)
 
 # Local places checked before any network call. /content is ephemeral on Colab;
 # the Drive copy survives a runtime reset.
@@ -81,6 +84,8 @@ def remote_base_candidates():
 
     add(os.environ.get("BENCH_REPO_RAW", ""), "env:BENCH_REPO_RAW")
     add(os.environ.get("GITHUB_RAW_BASE", ""), "env:GITHUB_RAW_BASE")
+    add(DEFAULT_RAW_BASE, "project_default")
+    add(DEFAULT_RAW_BASE.rsplit("/", 1)[0] + "/master", "project_default(master)")
     discovered = derive_raw_base_from_notebook_url(colab_notebook_url())
     if discovered:
         add(discovered["base"], "colab_notebook_url")
@@ -160,25 +165,8 @@ def fetch_data_file(name, target_dir=None):
             name, "\n  ".join(attempts), target_dir))
 
 
-def _upload_data_file(name, target_dir):
-    """Colab-only last resort: ask the user to pick the file."""
-    from google.colab import files  # type: ignore
-
-    print("Please upload {} (from the project repository).".format(name))
-    uploaded = files.upload()
-    for filename, payload in uploaded.items():
-        if filename != name:
-            continue
-        _validate_payload(name, payload)
-        target = Path(target_dir) / name
-        target.write_bytes(payload)
-        RECOVERED_FILES.append({"file": name, "source": "notebook_upload"})
-        return target
-    return None
-
-
 def locate_project_file(name, *, required=True):
-    """Find a data file locally, else fetch it, else upload it, else fail loudly."""
+    """Find a local data file or retrieve it from a known repository source."""
     for directory in SEARCH_DIRS:
         candidate = Path(directory) / name
         if candidate.is_file():
@@ -188,18 +176,9 @@ def locate_project_file(name, *, required=True):
     try:
         return fetch_data_file(name)
     except FileNotFoundError:
-        pass
-    try:
-        uploaded = _upload_data_file(name, data_dir())
-        if uploaded:
-            return uploaded
-    except Exception:  # noqa: BLE001 - not in Colab
-        pass
-    if required:
-        raise FileNotFoundError(
-            "{} could not be located or downloaded. See the attempts above, then "
-            "set BENCH_REPO_RAW and re-run this cell.".format(name))
-    return None
+        if required:
+            raise
+        return None
 
 
 CONFIG_PATH = locate_project_file("benchmark_config.json")

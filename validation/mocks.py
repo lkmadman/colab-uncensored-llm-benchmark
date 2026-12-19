@@ -13,7 +13,7 @@ import struct
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 
 FAKE_GPU = {
     "name": "Tesla T4",
@@ -291,6 +291,93 @@ class FakeCompletedProcess:
         self.stdout = stdout
         self.stderr = stderr
         self.returncode = returncode
+
+
+class FakeWidget:
+    """Small ipywidgets stand-in for notebook UI state-transition tests."""
+
+    def __init__(self, value=None, children=None, options=None, **kwargs):
+        self._value = value
+        self.children = tuple(children or ())
+        self.options = options
+        self.disabled = kwargs.get("disabled", False)
+        self.description = kwargs.get("description", "")
+        self.value_text = kwargs.get("value", "")
+        self.callbacks = []
+        self.observers = []
+        self.selected_index = kwargs.get("selected_index")
+        self.output = []
+        self._stdout_redirect = None
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, new_value):
+        old_value = self._value
+        self._value = new_value
+        if old_value != new_value:
+            change = {"name": "value", "old": old_value, "new": new_value,
+                      "owner": self, "type": "change"}
+            for callback in list(self.observers):
+                callback(change)
+
+    def observe(self, callback, names=None):
+        self.observers.append(callback)
+
+    def on_click(self, callback):
+        self.callbacks.append(callback)
+
+    def click(self):
+        for callback in list(self.callbacks):
+            callback(self)
+
+    def set_title(self, index, title):
+        self.title = title
+
+    def clear_output(self, wait=False):
+        self.output = []
+
+    def append_stdout(self, text):
+        self.output.append(str(text))
+
+    def __enter__(self):
+        self._stdout_redirect = redirect_stdout(self)
+        self._stdout_redirect.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_value, exc_traceback):
+        return self._stdout_redirect.__exit__(exc_type, exc_value, exc_traceback)
+
+    def write(self, text):
+        self.output.append(str(text))
+        return len(text)
+
+    def flush(self):
+        return None
+
+
+class FakeLayout(dict):
+    pass
+
+
+def build_widgets_module():
+    module = types.ModuleType("ipywidgets")
+    for name in (
+            "Dropdown", "Textarea", "FloatSlider", "Checkbox", "Accordion",
+            "VBox", "HBox", "Button", "IntProgress", "HTML", "Output"):
+        setattr(module, name, FakeWidget)
+    module.Layout = FakeLayout
+    return module
+
+
+def build_ipython_display_module():
+    display_module = types.ModuleType("IPython.display")
+    display_module.display = lambda *args, **kwargs: None
+    ipython_module = types.ModuleType("IPython")
+    ipython_module.display = display_module
+    return ipython_module, display_module
 
 
 NVIDIA_SMI_QUERY = "0, Tesla T4, 15360, 512, 14848, 550.54.15, 7.5"

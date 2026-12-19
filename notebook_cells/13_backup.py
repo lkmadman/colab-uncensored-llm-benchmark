@@ -1,9 +1,8 @@
 # =============================================================================
 # CELL 13 - Optional Google Drive backup
 # -----------------------------------------------------------------------------
-# Disabled by default (drive_backup.enabled=false). When enabled it copies the
-# exported results and the log to Drive so a recycled Colab runtime cannot lose
-# them. Model weights are never copied to Drive.
+# When enabled it copies exports and logs to Drive. Model files are stored
+# there only when the application cache option is explicitly enabled.
 # =============================================================================
 
 import shutil
@@ -19,6 +18,9 @@ def mount_drive(force=False):
     if target.is_dir():
         DRIVE_BACKUP.update({"mounted": True, "path": str(target)})
         return True
+    if not force and DRIVE_BACKUP.get("error"):
+        LOG.info("Skipping another Drive authorization attempt after the earlier failure.")
+        return False
     if not IN_COLAB:
         DRIVE_BACKUP["error"] = "not running in Colab; Drive mount unavailable"
         LOG.warning(DRIVE_BACKUP["error"])

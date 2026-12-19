@@ -18,7 +18,7 @@
       "12.1": "https://abetlen.github.io/llama-cpp-python/whl/cu121"
     },
     "wheel_index_cpu": "https://abetlen.github.io/llama-cpp-python/whl/cpu",
-    "allow_source_build_if_wheel_missing": true,
+    "allow_source_build_if_wheel_missing": false,
     "source_build_cmake_args": "-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=75 -DLLAMA_CUDA_F16=1",
     "source_build_timeout_seconds": 3000,
     "skip_install_if_cuda_capable": true
